@@ -1,0 +1,5 @@
+node_modules/
+.expo/
+dist/
+pdf-proof/generated/
+pdf-proof/fixtures/
