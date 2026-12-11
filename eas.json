@@ -1,0 +1,10 @@
+{
+  "build": {
+    "iphone-test": {
+      "distribution": "internal",
+      "ios": {
+        "buildConfiguration": "Release"
+      }
+    }
+  }
+}

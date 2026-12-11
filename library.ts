@@ -46,7 +46,7 @@ async function storePdf(source: File, name: string) {
   folder.create({ idempotent: true });
   const destination = new File(folder, name);
   if (destination.exists) throw new Error('A PDF with this filename is already in your library.');
-  source.move(destination);
+  await source.move(destination);
   return destination;
 }
 

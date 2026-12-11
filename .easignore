@@ -1,0 +1,7 @@
+node_modules/
+.expo/
+.wrangler/
+dist/
+dist-web/
+pdf-proof/generated/
+pdf-proof/fixtures/

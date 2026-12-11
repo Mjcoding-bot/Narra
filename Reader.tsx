@@ -1,34 +1,58 @@
 import * as Speech from 'expo-speech';
+import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import type { File } from 'expo-file-system';
-import { useContext, useEffect, useRef, useState, type ComponentRef } from 'react';
-import { ActivityIndicator, AppState, BackHandler, FlatList, Modal, Pressable, ScrollView, StatusBar, TextInput, View } from 'react-native';
+import { useContext, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
+import { ActivityIndicator, Alert, AppState, BackHandler, FlatList, Modal, Platform, Pressable, ScrollView, StatusBar, Text, TextInput, View, type ViewStyle } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import PdfWebView, { type PdfCommands, type PdfMessage } from './pdf-proof/PdfWebView';
-import { narrationSegment, narrationTuning, stopSpeech, waitForSpeechStop } from './narration';
-import type { NarrationPreferences } from './narrationPreferences';
+import { narrationSegment, narrationTuning, resolveNarrationVoice, stopSpeech, waitForSpeechStop } from './narration';
+import { sleepTimerOptions, type NarrationPreferences, type SleepMinutes } from './narrationPreferences';
 import { loadBookInfo, saveBookInfo, type BookInfo } from './bookInfo';
 import { isFinished, loadReadingProgress, saveReadingProgress, type ReadingProgress } from './readingProgress';
 import { Button, Icon, IconButton, styles as s, Theme, Txt } from './ui';
 import AudiobookPlayer from './AudiobookPlayer';
 import SpokenText from './SpokenText';
+import PassageSelection from './PassageSelection';
+import { AnnotationEditor, HighlightsNotes } from './HighlightsNotes';
+import { highlightColors, loadAnnotations, locatePassage, type Annotation, type Passage } from './annotations';
 import { createListeningTracker } from './listeningActivity';
 import { isTextBook, readTextPages } from './library';
-
+import { audiobookCues, audiobookFiles, audiobookSync, audiobookTranscript, paragraphSyncFiles, cueAt, textWords, type Cue, type PartMatch } from './importedAudiobook';
+import { openAudiobookSource } from './audiobookSource';
+import { alignLiveCuesWithAnchor, createLivePdfIndex, createParagraphMatcher, findChapterAudioTarget, findPreciseParagraphTarget, indexParagraphTimestamps, liveSegmentAtTime, mergeLiveSegments, paragraphMatchesAtPage, preciseParagraphSegments, resolveLiveParagraphMatch, type ChapterAudioTarget, type LiveAlignmentSegment, type LivePdfIndex, type LiveSwitchPending, type LiveSyncAnchor, type ParagraphMatch, type SyncTextPage } from './audiobookAlignment';
+import { createLiveSync } from './liveSync';
 type Page = { index: number; text: string; heading?: string; pageCount: number };
+function detectedPartSegment(source: Page, detected: PartMatch): LiveAlignmentSegment | undefined {
+  const { audioStart, audioEnd } = detected;
+  if (detected.page !== source.index || detected.confidence < 0.8 || audioStart === undefined ||
+    audioEnd === undefined || !Number.isFinite(audioStart) || !Number.isFinite(audioEnd) ||
+    audioStart < 0 || audioEnd <= audioStart) return;
+  const start = detected.start + (source.heading ? source.heading.length + 2 : 0);
+  const length = source.text.slice(start).split('\n\n')[0].length;
+  if (!length || start < 0 || (start !== 0 && source.text.slice(start - 2, start) !== '\n\n')) return;
+  return { start: audioStart, end: audioEnd, match: { page: source.index, start, length },
+    confidence: detected.confidence, wordCount: 4, anchorCount: 3 };
+}
 type PageRequest = { promise: Promise<Page>; resolve: (page: Page) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
 type Playback = 'idle' | 'playing' | 'paused';
-export default function Reader({ file, title, initialPage, autoPlay, preferences, onPickVoice, onBack, onNarrationEnd }: {
+export default function Reader({ file, title, initialPage, initialAnnotation, initialPart, restartPart, initialChapterTitle, autoPlay, syncTest, preferences, onPickVoice, onBack, onNarrationEnd }: {
   file: File; title: string; initialPage?: number; autoPlay?: boolean; preferences: NarrationPreferences; onPickVoice: () => void; onBack: () => void;
   onNarrationEnd?: () => void;
+  syncTest?: boolean;
+  initialAnnotation?: Annotation;
+  initialPart?: string;
+  restartPart?: boolean;
+  initialChapterTitle?: string;
 }) {
   const c = useContext(Theme);
   const [page, setPage] = useState<Page | null>(null);
+  const pageRef = useRef<Page | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [playback, setPlayback] = useState<Playback>('idle');
   const [rateOverride, setRateOverride] = useState<number>();
-  const tuning = narrationTuning(preferences.preset);
+  const tuning = narrationTuning(preferences);
   const rate = rateOverride ?? tuning.rate;
   const speeds = Array.from(new Set([0.8, tuning.rate, 1, 1.2, 1.5, 2]));
   const generation = useRef(0);
@@ -43,15 +67,25 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
   const failure = useRef('');
   const startup = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const viewport = useRef({ y: 0, height: 0 });
+  const progressWidth = useRef(0);
+  const scrubOrigin = useRef<{ local: number; page: number } | null>(null);
+  const [scrubFraction, setScrubFraction] = useState<number | null>(null);
   const paragraphY = useRef(new Map<string, number>());
+  const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [annotationView, setAnnotationView] = useState<'list' | 'select' | 'edit'>();
+  const [draft, setDraft] = useState<{ item: Annotation; existing?: boolean; addNote?: boolean }>();
+  const fingerprint = useRef<string | null>(null);
+  const [destination, setDestination] = useState(initialAnnotation);
   const [bookName, setBookName] = useState('');
   const [contents, setContents] = useState<{ title: string; page: number }[] | null>(null);
   const contentsRef = useRef<typeof contents>(null);
   const tracker = useRef<ReturnType<typeof createListeningTracker> | null>(null);
   const [showContents, setShowContents] = useState(false);
-  const [showAudio, setShowAudio] = useState(false);
+  const [showParts, setShowParts] = useState(false);
   const [player, setPlayer] = useState(Boolean(autoPlay));
   const [fullScreen, setFullScreen] = useState(false);
+  const [narrationEnabled, setNarrationEnabled] = useState(true);
 
   useEffect(() => {
     if (!fullScreen) return;
@@ -61,12 +95,67 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
     });
     return () => subscription.remove();
   }, [fullScreen]);
-  const [sleepMinutes, setSleepMinutes] = useState(0);
+  const [sleepMinutes, setSleepMinutes] = useState<SleepMinutes>(0);
   const [sleepDeadline, setSleepDeadline] = useState(0);
+  const sleepConfigured = useRef(false);
   const [pageInput, setPageInput] = useState('');
   const [spokenOffset, setSpokenOffset] = useState(0);
   const [wordLength, setWordLength] = useState(0);
   const [savedPosition] = useState(() => loadReadingProgress(file));
+  const [attachment] = useState(() => audiobookFiles(file));
+  const { tracks, test } = attachment;
+  const [part, setPart] = useState(() => syncTest ? 0 : Math.max(0, tracks.findIndex(track =>
+    initialPart ? track.name === initialPart : track.uri === savedPosition?.audioUri)));
+  const audio = tracks[part];
+  const trackData = useMemo(() => tracks.map((track, index) => {
+    if (syncTest) return { cues: index === 0 ? test?.cues ?? [] : [], transcript: [] as Cue[] };
+    const windows = audiobookSync(file, track);
+    const synced = audiobookCues(windows);
+    const attached = audiobookTranscript(file, track, track.name === attachment.transcriptPart ? attachment.cues : undefined);
+    return { cues: synced.length ? synced : attached, transcript: attached.length ? attached :
+      windows.flatMap(window => window.transcript ?? window.cues.filter(cue => cue.pdfPage === undefined)) };
+  }), [attachment, file, syncTest, test, tracks]);
+  const trackCues = useMemo(() => trackData.map(track => track.cues), [trackData]);
+  const cues = useMemo(() => trackCues.flat(), [trackCues]);
+  const cueOffset = trackCues.slice(0, part).reduce((total, current) => total + current.length, 0);
+  const audioSource = useMemo(() => audio ? openAudiobookSource(audio.uri) : undefined, [audio]);
+  useEffect(() => () => audioSource?.close(), [audioSource]);
+  const audioPlayer = useAudioPlayer(audioSource ? { uri: audioSource.uri } : null, { updateInterval: 100 });
+  const currentAudioPlayer = useRef(audioPlayer);
+  currentAudioPlayer.current = audioPlayer;
+  const audioStatus = useAudioPlayerStatus(audioPlayer);
+  const startedAudio = useRef(false);
+  const continueAudio = useRef(false);
+  const lastAudioSave = useRef(-5);
+  const [alignment, setAlignment] = useState(new Map<number, ParagraphMatch>());
+  const [liveMatch, setLiveMatch] = useState<ParagraphMatch>();
+  const [liveLatency, setLiveLatency] = useState(0);
+  const liveMatchRef = useRef<ParagraphMatch | undefined>(undefined);
+  const liveSession = useRef<Awaited<ReturnType<typeof createLiveSync>> | null>(null);
+  const [liveGeneration, setLiveGeneration] = useState(0);
+  const livePages = useRef<SyncTextPage[]>([]);
+  const livePdfIndex = useRef<LivePdfIndex | null>(null);
+  const liveSegments = useRef<LiveAlignmentSegment[]>([]);
+  const savedParagraphs = useRef<LiveAlignmentSegment[][]>([]);
+  const liveParagraphs = useRef<LiveAlignmentSegment[][]>([]);
+  const pdfRevision = useMemo(() => file.md5 ?? `${file.size}:${file.modificationTime}`, [file]);
+  const liveCoveredWindows = useRef<{ start: number; end: number }[]>([]);
+  const liveInFlight = useRef(false);
+  const livePendingSeek = useRef<number | undefined>(undefined);
+  const liveSwitchPending = useRef<LiveSwitchPending | undefined>(undefined);
+  const liveSeeked = useRef(false);
+  const liveAnchor = useRef<LiveSyncAnchor | undefined>(undefined);
+  const liveDiscoveryCues = useRef<Cue[]>([]);
+  const liveLocalMisses = useRef(0);
+  const [liveTimelineVersion, setLiveTimelineVersion] = useState(0);
+  const pendingAudioSeek = useRef<number | undefined>(undefined);
+  const switchingPart = useRef(false);
+  const restartOnOpen = useRef(restartPart);
+  const pendingChapterSeek = useRef<{ done: () => void; failed: () => void } | null>(null);
+  const chapterSeeking = useRef(false);
+  const pdfNavigationDetached = useRef(false);
+  const chapterScrollTarget = useRef<{ page: number; index: number } | null>(null);
+  const livePartSegments = useRef(new Map<string, LiveAlignmentSegment[]>());
   const positionRef = useRef<ReadingProgress | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const dirty = useRef(false);
@@ -101,29 +190,47 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
 
   function recordProgress(position: ReadingProgress) {
     positionRef.current = { ...position, updatedAt: Date.now() };
+    if (syncTest) return;
     dirty.current = true;
     saveTimer.current ??= setTimeout(flushProgress, 900);
   }
 
-  function updateProgress(changes: Partial<Pick<ReadingProgress, 'scrollY' | 'spokenOffset' | 'listenedAt' | 'finished'>>) {
-    if (positionRef.current) recordProgress({ ...positionRef.current, ...changes });
+  function updateProgress(changes: Partial<Pick<ReadingProgress, 'scrollY' | 'spokenOffset' | 'listenedAt' | 'finished' | 'audioUri' | 'audioSeconds'>>, rememberPart = true) {
+    const current = positionRef.current;
+    if (!current) return;
+    const audioParts = { ...current.audioParts };
+    if (current.audioUri && current.audioSeconds !== undefined && audioParts[current.audioUri] === undefined) {
+      audioParts[current.audioUri] = current.audioSeconds;
+    }
+    if (rememberPart && changes.audioUri && changes.audioSeconds !== undefined) {
+      audioParts[changes.audioUri] = changes.audioSeconds;
+    }
+    recordProgress({ ...current, ...changes, audioParts });
   }
 
-  function selectPage(next: Page, previous?: ReadingProgress) {
+  function selectPage(next: Page, previous?: ReadingProgress, savePdfPosition = true) {
+    pageRef.current = next;
     const spokenOffset = Math.min(previous?.spokenOffset ?? 0, next.text.length);
     offset.current = spokenOffset;
     setSpokenOffset(spokenOffset);
     setWordLength(0);
     paragraphY.current.clear();
+    viewport.current.y = previous?.scrollY ?? 0;
     draggedPage.current = null;
     const position = { page: next.index, scrollY: previous?.scrollY ?? 0, spokenOffset, pageCount: next.pageCount, pageTextLength: next.text.length,
-      listenedAt: positionRef.current?.listenedAt ?? savedPosition?.listenedAt, finished: isFinished(positionRef.current ?? savedPosition, next.pageCount) };
+      listenedAt: positionRef.current?.listenedAt ?? savedPosition?.listenedAt, finished: isFinished(positionRef.current ?? savedPosition, next.pageCount),
+      audioUri: positionRef.current?.audioUri ?? savedPosition?.audioUri, audioSeconds: positionRef.current?.audioSeconds ?? savedPosition?.audioSeconds,
+      audioParts: positionRef.current?.audioParts ?? savedPosition?.audioParts };
     restoreScroll.current = position.scrollY > 0 ? position : null;
-    recordProgress(position);
+    if (savePdfPosition || !positionRef.current) recordProgress(position);
     setPage(next);
   }
 
   function interrupt() {
+    if (audio && startedAudio.current) {
+      audioPlayer.pause();
+      updateProgress({ audioUri: audio.uri, audioSeconds: audioPlayer.currentTime });
+    }
     generation.current += 1;
     tracker.current?.close();
     tracker.current = null;
@@ -131,9 +238,12 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
       active.current = false;
       cancelChunk.current?.();
       cancelChunk.current = null;
-      void stopSpeech();
+      if (Platform.OS === 'web') void Speech.stop();
+      else void stopSpeech();
     }
   }
+  const currentInterrupt = useRef(interrupt);
+  currentInterrupt.current = interrupt;
 
   function readPage(index: number): Promise<Page> {
     if (failure.current) return Promise.reject(new Error(failure.current));
@@ -165,7 +275,13 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
       cacheBookInfo({ title: message.title, author: message.author, pages: message.pages });
       const saved = savedPosition && savedPosition.page < message.pages ? savedPosition : undefined;
       const requested = initialPage !== undefined && initialPage < message.pages ? initialPage : saved?.page ?? 0;
-      void goTo(requested, saved?.page === requested ? saved : undefined);
+      void goTo(requested, saved?.page === requested && !initialChapterTitle ? saved : undefined).then(() => {
+        const next = pageRef.current;
+        if (initialChapterTitle && next?.index === requested && mounted.current) {
+          const { blocks, heading } = chapterOpening(next, initialChapterTitle);
+          showChapter(next, heading?.start ?? 0, heading ? blocks.indexOf(heading) : 0);
+        }
+      });
       extractor.current?.send({ type: 'contents' });
     } else if (message.type === 'page') {
       const index = message.number - 1;
@@ -237,7 +353,7 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
     const subscription = AppState.addEventListener('change', state => {
       if (state !== 'active') {
         if (active.current) {
-          interrupt();
+          currentInterrupt.current();
           setPlayback('paused');
         }
         flushProgress();
@@ -245,7 +361,7 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
     });
     return () => {
       subscription.remove();
-      interrupt();
+      currentInterrupt.current();
       mounted.current = false;
       flushProgress();
       clearTimeout(startup.current);
@@ -257,37 +373,408 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
     };
   }, []);
 
+  async function waitForAudio() {
+    const deadline = Date.now() + 15_000;
+    while (!audioPlayer.isLoaded) {
+      if (!mounted.current || currentAudioPlayer.current !== audioPlayer || Date.now() >= deadline) {
+        throw new Error('The audiobook part could not load.');
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (!mounted.current || currentAudioPlayer.current !== audioPlayer) throw new Error('Audio source changed.');
+  }
+
+  useEffect(() => {
+    if (!audio) return;
+    const resume = continueAudio.current;
+    const target = pendingAudioSeek.current;
+    const chapterSeek = pendingChapterSeek.current;
+    continueAudio.current = false;
+    pendingAudioSeek.current = undefined;
+    pendingChapterSeek.current = null;
+    let cancelled = false;
+    function resumeTrack() {
+      if (!resume) return;
+      audioPlayer.setPlaybackRate(rate);
+      startedAudio.current = true;
+      audioPlayer.play();
+      setPlayback('playing');
+    }
+    if (target !== undefined || resume) {
+      void (async () => {
+        try {
+          await waitForAudio();
+          if (cancelled) return;
+          const seconds = Math.min(target ?? 0, audioPlayer.duration || Infinity);
+          if (target !== undefined) await audioPlayer.seekTo(seconds);
+          if (cancelled || currentAudioPlayer.current !== audioPlayer) return;
+          switchingPart.current = false;
+          if (chapterSeek) chapterSeek.done();
+          else {
+            startedAudio.current = true;
+            updateProgress({ audioUri: audio.uri, audioSeconds: seconds });
+            flushProgress();
+          }
+          resumeTrack();
+        } catch {
+          if (cancelled || currentAudioPlayer.current !== audioPlayer) return;
+          switchingPart.current = false;
+          setPlayback('paused');
+          if (chapterSeek) chapterSeek.failed();
+          else setNotice('Could not load or seek this audiobook part.');
+        }
+      })();
+    }
+    return () => { cancelled = true; };
+  }, [audio, audioPlayer]);
+
+  const pages = page?.pageCount;
+  useEffect(() => {
+    if (!pages || livePages.current.length === pages) return;
+    let cancelled = false;
+    void (async () => {
+      const found: SyncTextPage[] = [];
+      for (let index = 0; index < pages; index++) {
+        const source = await readPage(index);
+        if (cancelled) return;
+        found.push({ number: index + 1, text: source.text, bodyOffset: source.heading ? source.heading.length + 2 : 0 });
+      }
+      livePages.current = found;
+      livePdfIndex.current = createLivePdfIndex(found);
+      if (!syncTest) {
+        savedParagraphs.current = tracks.map((track, i) => {
+          const store = paragraphSyncFiles(file, track);
+          const data = trackData[i];
+          const json = JSON.stringify(data);
+          let hash = 2166136261;
+          for (let at = 0; at < json.length; at++) hash = Math.imul(hash ^ json.charCodeAt(at), 16777619);
+          const revision = `${pdfRevision}:${json.length}:${hash}`;
+          const cached = store.read<{ revision: string; segments: LiveAlignmentSegment[] }>('paragraph-map-v1.json');
+          if (cached?.revision === revision) return cached.segments;
+          const segments = indexParagraphTimestamps(found, livePdfIndex.current!, data.cues, data.transcript);
+          void store.write('paragraph-map-v1.json', { revision, segments }).catch(() => {});
+          return segments;
+        });
+        liveParagraphs.current = tracks.map(track => {
+          const store = paragraphSyncFiles(file, track);
+          return store.live().flatMap(name => {
+            const cached = store.read<{ revision: string; segments: LiveAlignmentSegment[] }>(name);
+            return cached?.revision === pdfRevision ? cached.segments : [];
+          }).sort((a, b) => a.start - b.start);
+        });
+      }
+      setLiveGeneration(value => value + 1);
+    })().catch(() => {});
+    return () => { cancelled = true; };
+  }, [pages]);
+
+  useEffect(() => {
+    liveMatchRef.current = undefined;
+    liveSegments.current = audio ? livePartSegments.current.get(audio.uri) ?? [] : [];
+    liveCoveredWindows.current = [];
+    liveInFlight.current = false;
+    livePendingSeek.current = undefined;
+    liveSwitchPending.current = undefined;
+    liveSeeked.current = false;
+    liveAnchor.current = undefined;
+    liveDiscoveryCues.current = [];
+    liveLocalMisses.current = 0;
+    setLiveMatch(undefined);
+    setLiveTimelineVersion(value => value + 1);
+    if (!audio) return;
+    let cancelled = false;
+    void createLiveSync(audio.uri).then(session => {
+      if (cancelled) session.close();
+      else { liveSession.current = session; setLiveGeneration(value => value + 1); }
+    }).catch(error => { if (!cancelled) setNotice(error instanceof Error ? error.message : 'Live matching is unavailable.'); });
+    return () => {
+      cancelled = true;
+      livePartSegments.current.set(audio.uri, liveSegments.current);
+      liveSession.current?.close();
+      liveSession.current = null;
+    };
+  }, [audio]);
+
+  useEffect(() => {
+    const detected = attachment.parts[part]?.match;
+    if (!audio || syncTest || !pages || !detected || detected.page >= pages || detected.audioStart === undefined) return;
+    let cancelled = false;
+    void readPage(detected.page).then(source => {
+      if (cancelled) return;
+      const segment = detectedPartSegment(source, detected);
+      if (!segment) return;
+      liveSegments.current = mergeLiveSegments(liveSegments.current, [segment], audioPlayer.currentTime);
+      setLiveTimelineVersion(value => value + 1);
+    }).catch(() => { /* Live matching can still discover the passage. */ });
+    return () => { cancelled = true; };
+  }, [audio, part, pages, syncTest]);
+
+  function needsLiveRecognition(targetTime: number) {
+    const lookAhead = Math.max(5, 5.5 * rate);
+    const indexed = liveSegmentAtTime(savedParagraphs.current[part] ?? [], targetTime) ??
+      liveSegmentAtTime(liveParagraphs.current[part] ?? [], targetTime);
+    if (indexed && indexed.start <= targetTime && indexed.end >= targetTime + lookAhead) return false;
+    return !liveCoveredWindows.current.some(window => window.start <= targetTime && window.end >= targetTime + lookAhead);
+  }
+
+  async function syncLiveAt(targetTime: number) {
+    if (!audio || !liveSession.current || !livePdfIndex.current) return;
+    if (liveInFlight.current) {
+      livePendingSeek.current = targetTime;
+      return;
+    }
+    if (!needsLiveRecognition(targetTime)) return;
+    const session = liveSession.current;
+    liveInFlight.current = true;
+    const duration = Math.min(16, Math.max(12, Math.round(10 * rate + 2)));
+    try {
+      const recognition = await session.recognize(targetTime, { duration, lookBehind: 1.5 });
+      if (liveSession.current !== session || recognition.busy) return;
+      setLiveLatency(recognition.processingSeconds);
+      if (recognition.windowEnd > recognition.windowStart) {
+        liveCoveredWindows.current = [
+          ...liveCoveredWindows.current.filter(window => window.end >= audioPlayer.currentTime - 120),
+          { start: recognition.windowStart, end: recognition.windowEnd },
+        ].slice(-24);
+      }
+      if (recognition.cues.length && livePdfIndex.current) {
+        cacheLiveParagraphs(recognition);
+        if (liveAnchor.current) {
+          const aligned = alignLiveCuesWithAnchor(livePdfIndex.current, recognition.cues, liveAnchor.current);
+          if (aligned.segments.length) {
+            liveLocalMisses.current = 0;
+            if (aligned.anchor) liveAnchor.current = aligned.anchor;
+            liveSegments.current = mergeLiveSegments(liveSegments.current, aligned.segments, audioPlayer.currentTime);
+          } else {
+            liveLocalMisses.current += 1;
+            if (liveLocalMisses.current >= 2) {
+              liveAnchor.current = undefined;
+              liveLocalMisses.current = 0;
+              liveDiscoveryCues.current = recognition.cues;
+            }
+          }
+        } else {
+          const windowCutoff = recognition.windowStart;
+          const combined = [
+            ...liveDiscoveryCues.current.filter(cue => cue.end >= targetTime - 25 && cue.end < windowCutoff),
+            ...recognition.cues,
+          ].sort((a, b) => a.start - b.start);
+          liveDiscoveryCues.current = combined;
+          const discovered = alignLiveCuesWithAnchor(livePdfIndex.current, combined);
+          if (discovered.segments.length && discovered.anchor) {
+            liveAnchor.current = discovered.anchor;
+            liveLocalMisses.current = 0;
+            liveDiscoveryCues.current = [];
+            liveSegments.current = mergeLiveSegments(liveSegments.current, discovered.segments, audioPlayer.currentTime);
+          }
+        }
+      }
+      setLiveTimelineVersion(value => value + 1);
+    } catch {
+      // Low-confidence or failed recognition leaves existing timestamped segments intact.
+    } finally {
+      if (liveSession.current === session) {
+        liveInFlight.current = false;
+        const pending = livePendingSeek.current;
+        livePendingSeek.current = undefined;
+        if (pending !== undefined) void syncLiveAt(pending);
+      }
+    }
+  }
+
+  function cacheLiveParagraphs(recognition: Awaited<ReturnType<Awaited<ReturnType<typeof createLiveSync>>['recognize']>>) {
+    if (!audio || syncTest || !livePdfIndex.current || !recognition.cues.length) return [];
+    const segments = preciseParagraphSegments(livePdfIndex.current, recognition.cues, true);
+    const history = liveParagraphs.current[part] ?? [];
+    liveParagraphs.current[part] = [...history, ...segments.filter(segment => !history.some(prior =>
+      prior.match.page === segment.match.page && prior.match.start === segment.match.start && Math.abs(prior.start - segment.start) < 0.1))]
+      .sort((a, b) => a.start - b.start);
+    const store = paragraphSyncFiles(file, audio);
+    void store.write(`paragraph-live-${Math.round(recognition.windowStart * 1000)}.json`,
+      { revision: pdfRevision, cues: recognition.cues, segments }).catch(() => {});
+    return segments;
+  }
+
+  useEffect(() => {
+    if (!audio || chapterSeeking.current || !audioStatus.playing || !liveSession.current || !livePdfIndex.current) return;
+    if (needsLiveRecognition(audioStatus.currentTime)) {
+      void syncLiveAt(audioStatus.currentTime);
+    }
+  }, [audio, audioStatus.playing, audioStatus.currentTime, rate, liveGeneration, liveTimelineVersion]);
+
+  const partCues = trackCues[part] ?? [];
+  const localCue = cueAt(partCues, audioStatus.currentTime);
+  const cueIndex = localCue < 0 ? -1 : cueOffset + localCue;
+  const recentCue = localCue < 0 ? partCues.findLastIndex(cue => cue.end <= audioStatus.currentTime) : -1;
+  const exactMatch = alignment.get(cueIndex);
+  const match = exactMatch ?? (recentCue >= 0 && audioStatus.currentTime - partCues[recentCue].end < 0.7
+    ? alignment.get(cueOffset + recentCue) : undefined);
+  const activeWord = localCue >= 0 ? partCues[localCue] : undefined;
+  useEffect(() => {
+    if (!audio || !startedAudio.current || chapterSeeking.current || pdfNavigationDetached.current) return;
+    const activeSegment = liveSegmentAtTime(savedParagraphs.current[part] ?? [], audioStatus.currentTime) ??
+      liveSegmentAtTime(liveParagraphs.current[part] ?? [], audioStatus.currentTime) ??
+      liveSegmentAtTime(liveSegments.current, audioStatus.currentTime);
+    const prev = liveMatchRef.current;
+    const resolved = resolveLiveParagraphMatch(
+      prev,
+      activeSegment,
+      liveSwitchPending.current,
+      audioStatus.currentTime,
+      liveSeeked.current,
+    );
+    liveSwitchPending.current = resolved.pending;
+    if (activeSegment) liveSeeked.current = false;
+    const nextMatch = resolved.match ?? match;
+    if (nextMatch?.page === prev?.page && nextMatch?.start === prev?.start) return;
+    liveMatchRef.current = nextMatch;
+    setLiveMatch(nextMatch);
+    if (!nextMatch) return;
+    void (async () => {
+      const currentPage = pageRef.current;
+      const next = currentPage?.index === nextMatch.page ? currentPage : await readPage(nextMatch.page);
+      if (!mounted.current || chapterSeeking.current || pdfNavigationDetached.current || liveMatchRef.current !== nextMatch) return;
+      if (pageRef.current?.index !== nextMatch.page) selectPage(next, undefined, false);
+      offset.current = nextMatch.start;
+      setSpokenOffset(nextMatch.start);
+    })().catch(() => { /* Keep playback going if the PDF page cannot be read. */ });
+  }, [audio, audioStatus.currentTime, liveGeneration, liveTimelineVersion, match]);
+
+  useEffect(() => {
+    if (!pages || !cues.length) return;
+    let cancelled = false;
+    const matches = new Map<number, ParagraphMatch>();
+    const located = cues.map((cue, index) => ({ cue, index })).filter(({ cue }) =>
+      Number.isInteger(cue.pdfPage) && Number.isInteger(cue.pdfStart) && Number.isInteger(cue.pdfEnd));
+    const locatedIndices = new Set(located.map(entry => entry.index));
+    const locatedByPage = new Map<number, typeof located>();
+    for (const entry of located) {
+      const entries = locatedByPage.get(entry.cue.pdfPage!) ?? [];
+      entries.push(entry);
+      locatedByPage.set(entry.cue.pdfPage!, entries);
+    }
+    const fallbackIndices = cues.map((_, index) => index).filter(index => !locatedIndices.has(index));
+    const fallbackCues = fallbackIndices.map(index => cues[index]);
+    const fallbackMatches = new Map<number, ParagraphMatch>();
+    const matchPage = fallbackCues.length ? createParagraphMatcher(fallbackCues) : undefined;
+    void (async () => {
+      for (let index = 0; index < pages; index++) {
+        const source = await readPage(index);
+        if (cancelled) return;
+        for (const [cue, match] of paragraphMatchesAtPage(index, source.text, locatedByPage.get(index) ?? [], source.heading ? source.heading.length + 2 : 0)) matches.set(cue, match);
+        if (matchPage?.(index, source.text, fallbackMatches)) {
+          for (const [cue, match] of fallbackMatches) matches.set(fallbackIndices[cue], match);
+        }
+        if (matches.size) setAlignment(new Map(matches));
+      }
+    })().catch(() => { /* Unmatched text does not prevent listening. */ });
+    return () => { cancelled = true; };
+  }, [pages, cues, audio]);
+
+  useEffect(() => {
+    if (!audio || !startedAudio.current || chapterSeeking.current || switchingPart.current) return;
+    if (syncTest && test && audioStatus.playing && audioStatus.currentTime >= test.audioSeconds) {
+      audioPlayer.pause();
+      setPlayback('paused');
+      setNotice('End of the one-minute sync test.');
+      return;
+    }
+    if (audioStatus.playing && Math.abs(audioStatus.currentTime - lastAudioSave.current) >= 5) {
+      lastAudioSave.current = audioStatus.currentTime;
+      updateProgress({ audioUri: audio.uri, audioSeconds: audioStatus.currentTime });
+    }
+    if (audioStatus.didJustFinish) {
+      startedAudio.current = false;
+      updateProgress({ audioUri: audio.uri, audioSeconds: audioStatus.currentTime });
+      if (!syncTest && part + 1 < tracks.length) {
+        jumpPart(part + 1, 0, true);
+        return;
+      }
+      setPlayback('idle');
+      updateProgress({ audioUri: audio.uri, audioSeconds: 0, finished: true }, false);
+      flushProgress();
+    }
+    if (audioStatus.playbackState === 'failed') {
+      setPlayback('paused');
+      setNotice('This audiobook could not be played. Try importing it as MP3 or M4A.');
+    }
+  }, [audioStatus.currentTime, audioStatus.playing, audioStatus.didJustFinish, audioStatus.playbackState]);
+
   async function start() {
+    if (!narrationEnabled) return;
     if (!page || error || loading || active.current || AppState.currentState === 'background') return;
+    if (player && !sleepConfigured.current) {
+      sleepConfigured.current = true;
+      const minutes = preferences.sleepMinutes ?? 0;
+      if (minutes) {
+        setSleepMinutes(minutes);
+        setSleepDeadline(Date.now() + minutes * 60_000);
+      }
+    }
+    if (audio) {
+      if (switchingPart.current) return;
+      try {
+        pdfNavigationDetached.current = false;
+        if (Platform.OS !== 'web') await setAudioModeAsync({ shouldPlayInBackground: true, playsInSilentMode: true });
+        await waitForAudio();
+        if (syncTest && test && audioPlayer.currentTime >= test.audioSeconds) await audioPlayer.seekTo(0);
+        const position = positionRef.current ?? savedPosition;
+        if (!syncTest && !startedAudio.current) {
+          const resume = restartOnOpen.current ? 0 :
+            position?.audioUri === audio.uri ? position.audioSeconds : position?.audioParts?.[audio.uri];
+          restartOnOpen.current = false;
+          if (resume && resume > 0) await audioPlayer.seekTo(resume);
+          if (!mounted.current || currentAudioPlayer.current !== audioPlayer) return;
+          updateProgress({ audioUri: audio.uri, audioSeconds: resume ?? 0 });
+        }
+        startedAudio.current = true;
+        audioPlayer.setPlaybackRate(rate);
+        audioPlayer.play();
+        setPlayback('playing');
+        setNotice('');
+        updateProgress({ listenedAt: Date.now() });
+      } catch {
+        setPlayback('paused');
+        setNotice('Could not start the audiobook. Tap Play to retry.');
+      }
+      return;
+    }
     active.current = true;
     const run = ++generation.current;
     setPlayback('playing');
     setNotice('');
-    updateProgress({ listenedAt: Date.now() });
-    if (page.index + 1 === page.pageCount && offset.current >= page.text.length) offset.current = 0;
     try {
-      await waitForSpeechStop();
-      const requestedVoice = preferences.voice?.identifier;
-      const available = requestedVoice ? await Speech.getAvailableVoicesAsync().catch(() => []) : [];
+      if (Platform.OS !== 'web') await waitForSpeechStop();
+      // Safari can require a direct tap before the first browser utterance.
+      const available = Platform.OS === 'web'
+        ? (globalThis.speechSynthesis?.getVoices() ?? []).filter(voice => voice.localService)
+          .map(voice => ({ identifier: voice.voiceURI, name: voice.name, language: voice.lang, quality: 'Default' as Speech.VoiceQuality }))
+        : await Speech.getAvailableVoicesAsync().catch(() => []);
       if (run !== generation.current) return;
-      const voice = available.find(option => option.identifier === requestedVoice)?.identifier;
+      const voice = resolveNarrationVoice(available, preferences.voice?.identifier)?.identifier;
       tracker.current = createListeningTracker(file.name, bookName || title, rate);
       let current = page;
       let spoke = offset.current > 0;
       while (generation.current === run) {
         while (offset.current < current.text.length && generation.current === run) {
           const begin = offset.current;
-          const { end, pause: pauseMs } = narrationSegment(current.text, begin, preferences.preset, current.heading);
+          const { end, pause: paragraphPause } = narrationSegment(current.text, begin, preferences.preset, current.heading);
+          const pauseMs = preferences.trimLongPauses ? Math.min(paragraphPause, 100) : paragraphPause;
           const chunk = current.text.slice(begin, end);
           if (chunk.trim()) {
             const completed = await new Promise<boolean>((resolve, reject) => {
-              cancelChunk.current = () => resolve(false);
+              const startupTimer = Platform.OS === 'web' ? setTimeout(() => {
+                reject(new Error('Safari did not start narration. Tap Play again or try another voice.'));
+                void Speech.stop();
+              }, 5000) : undefined;
+              cancelChunk.current = () => { clearTimeout(startupTimer); resolve(false); };
               Speech.speak(chunk, {
                 rate,
                 pitch: tuning.pitch,
                 voice,
                 useApplicationAudioSession: false,
                 onStart: () => {
+                  clearTimeout(startupTimer);
                   if (run !== generation.current) return;
                   const chapter = contentsRef.current?.findLast(entry => entry.page <= current.index + 1);
                   tracker.current?.begin(current.index, chapter?.page);
@@ -301,6 +788,7 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
                   }
                 },
                 onDone: () => {
+                  clearTimeout(startupTimer);
                   if (run === generation.current) {
                     tracker.current?.end();
                     offset.current = end;
@@ -309,10 +797,11 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
                   resolve(true);
                 },
                 onStopped: () => {
+                  clearTimeout(startupTimer);
                   if (run === generation.current) tracker.current?.end();
                   resolve(false);
                 },
-                onError: reject,
+                onError: error => { clearTimeout(startupTimer); reject(error); },
               });
             });
             if (run !== generation.current) return;
@@ -370,6 +859,11 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
     flushProgress();
   }
 
+  function toggleNarration() {
+    if (narrationEnabled && (active.current || audioStatus.playing)) pause();
+    setNarrationEnabled(!narrationEnabled);
+  }
+
   useEffect(() => {
     if (shouldAutoPlay.current && !loading && page && !error) {
       shouldAutoPlay.current = false;
@@ -378,33 +872,133 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
   }, [loading, page, error]);
 
   let position = 0;
-  const paragraphs = page?.text.split('\n\n').filter(Boolean).map(text => {
+  const paragraphs = page?.text.split('\n\n').map(text => {
     const paragraph = { text, start: position };
     position += text.length + 2;
     return paragraph;
-  }) ?? [];
+  }).filter(paragraph => paragraph.text.length > 0) ?? [];
   const activeParagraph = paragraphs.findLastIndex(paragraph => paragraph.start <= spokenOffset);
+  const paragraphHighlightActive = playback !== 'idle' && (audio ? Boolean(match || liveMatch) : narrationEnabled) &&
+    activeParagraph >= 0 && !!page && (!audio || liveMatch?.page === page.index);
   const chapterIndex = contents?.findLastIndex(entry => entry.page <= (page?.index ?? -1) + 1) ?? -1;
   const chapter = chapterIndex >= 0 ? contents?.[chapterIndex] : undefined;
   const previousChapter = chapterIndex > 0 ? contents?.[chapterIndex - 1] : undefined;
   const nextChapter = contents?.[chapterIndex + 1];
   const currentNumber = (page?.index ?? 0) + 1;
   const progress = page ? (page.index + (page.text.length ? spokenOffset / page.text.length : 0)) / page.pageCount * 100 : 0;
+  const audioDuration = syncTest ? test?.audioSeconds ?? audioStatus.duration : audioStatus.duration;
+  const seekProgress = audio ? Math.min(100, audioDuration > 0 ? audioStatus.currentTime / audioDuration * 100 : 0) :
+    page?.text.length ? spokenOffset / page.text.length * 100 : 0;
+  const displayedSeekProgress = (scrubFraction ?? seekProgress / 100) * 100;
 
-  useEffect(() => {
-    if (playback !== 'playing' || !page) return;
-    const y = paragraphY.current.get(`${page.index}:${activeParagraph}`);
-    if (y !== undefined) {
-      const scrollY = Math.max(0, y - 24);
-      draggedPage.current = null;
-      scroll.current?.scrollTo({ y: scrollY, animated: true });
-      updateProgress({ scrollY });
+  function scrubAt(pageX: number) {
+    const origin = scrubOrigin.current;
+    const width = progressWidth.current - 14;
+    if (!origin || width <= 0) return;
+    return Math.max(0, Math.min(1, (origin.local + pageX - origin.page - 7) / width));
+  }
+  const pageSeconds = (page?.text.length ?? 0) / (14 * rate);
+  const elapsedSeconds = Math.min(spokenOffset / (14 * rate), pageSeconds);
+  const formatTime = (seconds: number) => {
+    const whole = Math.floor(seconds);
+    return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0');
+  };
+  const pageTime = formatTime(elapsedSeconds) + ' / ' + formatTime(pageSeconds);
+
+  function refreshAnnotations() {
+    try {
+      const entries = loadAnnotations().filter(item => item.book === file.name);
+      if (entries.length || initialAnnotation) fingerprint.current ??= file.md5 ?? entries[0]?.fingerprint;
+      setAnnotations(entries.filter(item => item.fingerprint === fingerprint.current));
+    } catch {
+      Alert.alert('Could not load highlights and notes.');
     }
-  }, [page?.index, activeParagraph, playback]);
+  }
+
+  useEffect(refreshAnnotations, []);
+
+  function openAnnotation(item: Annotation) {
+    setAnnotationView(undefined);
+    setDestination(item);
+    if (page?.index !== item.passages[0].page) jumpTo(item.passages[0].page + 1);
+  }
+
+  function scrollToPassage(index: number, y: number) {
+    if (page && scroll.current && chapterScrollTarget.current?.page === page.index &&
+      chapterScrollTarget.current.index === index) {
+      chapterScrollTarget.current = null;
+      const scrollY = Math.max(0, y - 24);
+      scroll.current.scrollTo({ y: scrollY, animated: false });
+      updateProgress({ scrollY });
+      return;
+    }
+    if (!destination || !page || page.index !== destination.passages[0].page || !scroll.current) return;
+    if (index !== destinationParagraph) return;
+    const scrollY = Math.max(0, y - 24);
+    restoreScroll.current = null;
+    scroll.current.scrollTo({ y: scrollY, animated: false });
+    updateProgress({ scrollY });
+    setDestination(undefined);
+  }
+
+  const target = destination?.passages[0];
+  const targetOffset = target && page?.index === target.page && destination?.fingerprint === fingerprint.current
+    ? locatePassage(page.text, target) : undefined;
+  const destinationParagraph = targetOffset === undefined ? -1 : paragraphs.findLastIndex(paragraph => paragraph.start <= targetOffset);
+  useEffect(() => {
+    if (!destination || loading || !page || page.index !== target?.page) return;
+    if (destinationParagraph < 0) {
+      setDestination(undefined);
+      Alert.alert('Passage location unavailable', 'The saved passage is still available in Highlights & Notes.');
+    } else {
+      const y = paragraphY.current.get(page.index + ':' + destinationParagraph);
+      if (y !== undefined) scrollToPassage(destinationParagraph, y);
+    }
+  }, [destination, destinationParagraph, loading, page]);
+
+  function createAnnotation(passages: Passage[], addNote: boolean) {
+    try {
+      fingerprint.current ??= file.md5;
+      if (!fingerprint.current) throw new Error();
+      const now = Date.now();
+      setDraft({ addNote, item: {
+        id: now + '-' + Math.random().toString(36).slice(2), book: file.name, fingerprint: fingerprint.current,
+        title: bookName || title, chapter: contentsRef.current?.findLast(entry => entry.page <= passages[0].page + 1)?.title,
+        passages, color: 'Yellow', note: '', createdAt: now,
+      } });
+      setAnnotationView('edit');
+    } catch {
+      Alert.alert('Could not identify this book.', 'The passage was not saved.');
+    }
+  }
+
+  const pageHighlights = useMemo(() => page ? annotations.flatMap(item => item.passages.flatMap(passage => {
+    if (passage.page !== page.index) return [];
+    const start = locatePassage(page.text, passage);
+    return start === undefined ? [] : [{ item, start, end: start + passage.quote.length }];
+  })) : [], [annotations, page]);
+
+  function renderPassage(text: string, start: number, speaking: boolean) {
+    const highlights = pageHighlights.filter(mark => mark.start < start + text.length && mark.end > start);
+    const edges = [...new Set([0, text.length, ...highlights.flatMap(mark => [
+      Math.max(0, mark.start - start), Math.min(text.length, mark.end - start),
+    ])])].sort((a, b) => a - b);
+    return edges.slice(0, -1).map((from, index) => {
+      const end = edges[index + 1];
+      const mark = highlights.findLast(mark => mark.start <= start + from && mark.end >= start + end);
+      const wordFrom = Math.max(from, spokenOffset - start);
+      const wordEnd = Math.min(end, spokenOffset - start + wordLength);
+      const segment = <SpokenText text={text.slice(from, end)} start={wordFrom - from} length={speaking ? wordEnd - wordFrom : 0} />;
+      return <Text key={from} style={mark ? { backgroundColor: highlightColors[mark.item.color] } : undefined}
+        onPress={mark ? () => { if (active.current || audioStatus.playing) pause(); setDraft({ item: mark.item, existing: true }); setAnnotationView('edit'); }
+          : audio && page ? () => void jumpToParagraph(page, { text, start }) : undefined}>{segment}</Text>;
+    });
+  }
 
   function skipParagraph(direction: number) {
     const target = paragraphs[activeParagraph + direction];
     if (!target) return;
+    if (audio && page) { void jumpToParagraph(page, target); return; }
     interrupt();
     offset.current = target.start;
     setSpokenOffset(target.start);
@@ -443,7 +1037,36 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
     return () => clearTimeout(timer);
   }, [sleepDeadline]);
 
+  function changeSleepTimer() {
+    sleepConfigured.current = true;
+    const next = sleepTimerOptions[(sleepTimerOptions.indexOf(sleepMinutes) + 1) % sleepTimerOptions.length];
+    setSleepMinutes(next);
+    setSleepDeadline(next ? Date.now() + next * 60_000 : 0);
+  }
+
   function seek(fraction: number) {
+    if (audio) {
+      if (switchingPart.current || !audioStatus.duration || !Number.isFinite(fraction)) return;
+      const duration = syncTest ? test?.audioSeconds ?? audioStatus.duration : audioStatus.duration;
+      const seconds = Math.max(0, Math.min(1, fraction)) * duration;
+      startedAudio.current = true;
+      pdfNavigationDetached.current = false;
+      liveSeeked.current = true;
+      if (!liveSegmentAtTime(liveSegments.current, seconds) || Math.abs(seconds - audioStatus.currentTime) > 15) {
+        liveAnchor.current = undefined;
+        liveDiscoveryCues.current = [];
+        liveLocalMisses.current = 0;
+        liveSwitchPending.current = undefined;
+        liveMatchRef.current = undefined;
+        setLiveMatch(undefined);
+      }
+      void audioPlayer.seekTo(seconds).then(() => {
+        if (!mounted.current || currentAudioPlayer.current !== audioPlayer) return;
+        updateProgress({ audioUri: audio.uri, audioSeconds: seconds });
+        void syncLiveAt(seconds);
+      }).catch(() => {});
+      return;
+    }
     if (!page?.text.length || !Number.isFinite(fraction)) return;
     const resume = active.current;
     interrupt();
@@ -458,14 +1081,236 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
   }
 
   function playerJump(number: number) {
+    if (audio) {
+      void jumpToChapter(number);
+      return;
+    }
     if (number === currentNumber) return;
     shouldAutoPlay.current = active.current;
     jumpTo(number);
   }
 
+  function showChapter(next: Page, start: number, index: number) {
+    const samePage = pageRef.current?.index === next.index;
+    const y = start === 0 ? 0 : samePage ? paragraphY.current.get(`${next.index}:${index}`) : undefined;
+    if (!samePage || positionRef.current?.page !== next.index) selectPage(next);
+    offset.current = start;
+    setSpokenOffset(start);
+    setWordLength(0);
+    setError('');
+    setLoading(false);
+    updateProgress({ spokenOffset: start });
+    if (y === undefined || (!samePage && start !== 0)) {
+      chapterScrollTarget.current = { page: next.index, index };
+    } else {
+      chapterScrollTarget.current = null;
+      const scrollY = Math.max(0, y - 24);
+      scroll.current?.scrollTo({ y: scrollY, animated: false });
+      updateProgress({ scrollY });
+    }
+  }
+
+  function chapterOpening(next: Page, title?: string) {
+    const normalize = (text: string) => textWords(text).map(word => word.word).join(' ');
+    const key = title ? normalize(title) : '';
+    let start = 0;
+    const blocks = next.text.split('\n\n').map(text => {
+      const block = { text, start };
+      start += text.length + 2;
+      return block;
+    }).filter(block => block.text);
+    const titles = key ? blocks.filter(block => normalize(block.text) === key) : [];
+    return { blocks, heading: titles.length === 1 ? titles[0] : undefined };
+  }
+
+  async function jumpToChapter(number: number, title?: string) {
+    setShowContents(false);
+    if (chapterSeeking.current || switchingPart.current) return;
+    chapterSeeking.current = true;
+    try {
+      const next = pageRef.current?.index === number - 1 ? pageRef.current : await readPage(number - 1);
+      if (!mounted.current) return;
+      const samePageChapters = (contentsRef.current ?? []).filter(chapter => chapter.page === number);
+      const chapterTitle = title ?? (samePageChapters.length === 1 ? samePageChapters[0].title : undefined);
+      const { blocks, heading } = chapterOpening(next, chapterTitle);
+      const index = heading ? blocks.indexOf(heading) : 0;
+      const start = heading?.start ?? 0;
+      if (!audio) {
+        interrupt();
+        setPlayback('idle');
+        setNotice('');
+      }
+      showChapter(next, start, index);
+      if (!audio) { chapterSeeking.current = false; return; }
+      const opening = samePageChapters.length > 1 && !heading ? [] :
+        blocks.slice(index, heading || next.heading ? index + 2 : index + 1).map(block => block.start);
+      await seekToPassage(next, opening, false);
+    } catch {
+      chapterSeeking.current = false;
+      setNotice('Could not open that PDF chapter.');
+    }
+  }
+
+  async function jumpToParagraph(page: Page, paragraph: { text: string; start: number }) {
+    if (!audio || chapterSeeking.current || switchingPart.current || !paragraph.text.trim()) return;
+    chapterSeeking.current = true;
+    await seekToPassage(page, [paragraph.start], true);
+  }
+
+  async function seekToPassage(next: Page, opening: number[], play: boolean) {
+    if (!audio) { chapterSeeking.current = false; return; }
+    const fail = (message: string) => {
+      if (!play) {
+        pdfNavigationDetached.current = true;
+        liveMatchRef.current = undefined;
+        setLiveMatch(undefined);
+        pause();
+      }
+      chapterSeeking.current = false;
+      setNotice(message);
+    };
+    try {
+      const candidates: ChapterAudioTarget[] = [];
+      let cueIndex = 0;
+      for (const [track, list] of trackCues.entries()) {
+        const detected = !syncTest && attachment.parts[track]?.match;
+        const openingSegment = detected ? detectedPartSegment(next, detected) : undefined;
+        if (openingSegment && !play) candidates.push({ ...openingSegment, part: track });
+        const cached = [...(savedParagraphs.current[track] ?? []), ...(liveParagraphs.current[track] ?? [])];
+        for (const segment of cached) {
+          if (segment.firstWordInParagraph === 0 && segment.match.page === next.index && opening.includes(segment.match.start)) {
+            candidates.push({ ...segment, part: track });
+          }
+        }
+        const located = list.flatMap((cue, index) => cue.pdfPage === next.index ? [{ cue, index }] : []);
+        const direct = paragraphMatchesAtPage(next.index, next.text, located, next.heading ? next.heading.length + 2 : 0);
+        for (const [index, cue] of list.entries()) {
+          const match = direct.get(index) ?? (!play ? alignment.get(cueIndex + index) : undefined);
+          if (!match || match.page !== next.index) continue;
+          const wordStart = cue.pdfStart === undefined ? undefined : cue.pdfStart + (next.heading ? next.heading.length + 2 : 0);
+          if (play && wordStart !== match.start || !play && wordStart !== undefined && wordStart > match.start + 35) continue;
+          candidates.push({ part: track, start: cue.start, end: cue.end, match });
+        }
+        cueIndex += list.length;
+        const segments = track === part ? liveSegments.current : livePartSegments.current.get(tracks[track].uri) ?? [];
+        for (const segment of segments) {
+          if (!play && segment.confidence >= 0.8 && (segment.firstWordInParagraph ?? Infinity) <= 3) {
+            candidates.push({ ...segment, part: track });
+          }
+        }
+      }
+      let target = play ? findPreciseParagraphTarget(candidates, next.index, opening[0]) :
+        findChapterAudioTarget(candidates, next.index, opening);
+      const hasCandidate = candidates.some(candidate => candidate.match.page === next.index && opening.includes(candidate.match.start));
+      // A paragraph near the current position can be matched without preparing the audiobook.
+      if (play && !target && !hasCandidate && liveSession.current && livePdfIndex.current && !liveInFlight.current) {
+        const session = liveSession.current;
+        const pdf = livePdfIndex.current;
+        try {
+          const heard = await session.recognize(audioPlayer.currentTime, { duration: 16, lookBehind: 5 });
+          if (!mounted.current || session !== liveSession.current) {
+            chapterSeeking.current = false;
+            return;
+          }
+          const segments = cacheLiveParagraphs(heard);
+          if (pdf === livePdfIndex.current) {
+            target = findPreciseParagraphTarget(segments.filter(segment => segment.firstWordInParagraph === 0)
+              .map(segment => ({ ...segment, part })), next.index, opening[0]);
+          }
+        } catch { /* A missing recognition model leaves saved timestamp matching available. */ }
+      }
+      if (!target) {
+        fail(play ? 'No reliable timestamp for this paragraph. Play nearby audio or attach a timed transcript for its part.' :
+          'Chapter opened. No reliable audiobook timestamp was found, so playback is paused.');
+        return;
+      }
+      const destinationAudio = tracks[target.part];
+      const commit = () => {
+        offset.current = target.match.start;
+        setSpokenOffset(target.match.start);
+        setWordLength(0);
+        liveSeeked.current = true;
+        pdfNavigationDetached.current = false;
+        liveAnchor.current = undefined;
+        liveSwitchPending.current = undefined;
+        liveDiscoveryCues.current = [];
+        liveLocalMisses.current = 0;
+        liveMatchRef.current = target.match;
+        setLiveMatch(target.match);
+        liveSegments.current = mergeLiveSegments(liveSegments.current, [{
+          start: target.start, end: target.end, match: target.match, confidence: 1, wordCount: 4, anchorCount: 3,
+        }], target.start);
+        setLiveTimelineVersion(value => value + 1);
+        startedAudio.current = true;
+        if (play && target.part === part) {
+          audioPlayer.setPlaybackRate(rate);
+          audioPlayer.play();
+        }
+        setPlayback(play || audioPlayer.playing ? 'playing' : 'paused');
+        updateProgress({ audioUri: destinationAudio.uri, audioSeconds: target.start });
+        flushProgress();
+        chapterSeeking.current = false;
+        setNotice('');
+      };
+      if (target.part !== part) {
+        pendingChapterSeek.current = { done: commit, failed: () => {
+          setPlayback('paused');
+          fail('Could not seek to that audiobook position.');
+        } };
+        jumpPart(target.part, target.start, play || audioPlayer.playing);
+      } else {
+        await waitForAudio();
+        await audioPlayer.seekTo(target.start);
+        if (mounted.current && currentAudioPlayer.current === audioPlayer) commit();
+      }
+    } catch {
+      fail('Could not seek to that audiobook position.');
+    }
+  }
+
   function changeSpeed() {
     if (active.current) pause();
     setRateOverride(speeds[(speeds.indexOf(rate) + 1) % speeds.length]);
+    if (audio) audioPlayer.setPlaybackRate(speeds[(speeds.indexOf(rate) + 1) % speeds.length]);
+  }
+
+  function jumpPart(index: number, seconds?: number, resume = audioPlayer.playing) {
+    const next = tracks[index];
+    if (!next || index === part || switchingPart.current) return;
+    if (audio && startedAudio.current) updateProgress({ audioUri: audio.uri, audioSeconds: audioPlayer.currentTime });
+    const target = seconds ?? positionRef.current?.audioParts?.[next.uri] ?? 0;
+    continueAudio.current = resume;
+    pendingAudioSeek.current = target;
+    switchingPart.current = true;
+    audioPlayer.pause();
+    startedAudio.current = false;
+    pdfNavigationDetached.current = false;
+    setWordLength(0);
+    lastAudioSave.current = -5;
+    flushProgress();
+    setPart(index);
+  }
+
+  async function playPart(index: number, restart = false) {
+    if (switchingPart.current || chapterSeeking.current) return;
+    setShowParts(false);
+    if (index !== part) { jumpPart(index, restart ? 0 : undefined, true); return; }
+    if (!restart || !audio) { void start(); return; }
+    try {
+      await waitForAudio();
+      await audioPlayer.seekTo(0);
+      if (currentAudioPlayer.current !== audioPlayer) return;
+      pdfNavigationDetached.current = false;
+      liveSeeked.current = true;
+      liveAnchor.current = undefined;
+      liveSwitchPending.current = undefined;
+      liveMatchRef.current = undefined;
+      setLiveMatch(undefined);
+      startedAudio.current = true;
+      updateProgress({ audioUri: audio.uri, audioSeconds: 0 });
+      flushProgress();
+      await start();
+    } catch { setNotice('Could not restart this audiobook part.'); }
   }
 
   function togglePlayerBookmark() {
@@ -478,29 +1323,33 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
     }
   }
 
-  const leaveReader = () => { interrupt(); flushProgress(); onBack(); };
+  const leaveReader = () => {
+    interrupt();
+    flushProgress();
+    onBack();
+  };
   return <>
     {!plainText && !failure.current && <PdfWebView file={file} ref={extractor} onMessage={receive} />}
     {player ? <AudiobookPlayer file={file} info={playerInfo} title={bookName || title.replace(/_+/g, ' ')}
-      subtitle={chapter ? `Chapter ${chapterIndex + 1} · ${chapter.title}` : page ? `Page ${currentNumber} of ${page.pageCount}` : ''}
-      paragraph={paragraphs[activeParagraph]?.text} transcript={page?.text ?? ''}
+      subtitle={audio && tracks.length > 1 ? `Part ${part + 1} of ${tracks.length}` :
+        chapter ? `Chapter ${chapterIndex + 1} · ${chapter.title}` : page ? `Page ${currentNumber} of ${page.pageCount}` : ''}
+      paragraph={audio && !liveMatch ? 'Listening for a matching passage…' : paragraphs[activeParagraph]?.text}
+      transcript={page?.text ?? ''}
       wordStart={spokenOffset} wordLength={wordLength} paragraphStart={paragraphs[activeParagraph]?.start ?? 0}
-      fraction={page?.text.length ? Math.min(1, spokenOffset / page.text.length) : 0}
-      duration={(page?.text.length ?? 0) / (14 * rate)} rate={rate} voice={preferences.voice?.name ?? 'System Voice'}
+      fraction={audio ? Math.min(1, audioStatus.currentTime / ((syncTest ? test?.audioSeconds : audioStatus.duration) || 1)) : page?.text.length ? Math.min(1, spokenOffset / page.text.length) : 0}
+      duration={audio ? (syncTest ? test?.audioSeconds ?? 0 : audioStatus.duration) : pageSeconds}
+      rate={rate} voice={audio ? 'Imported audio' : preferences.voice?.name ?? 'System Voice'} recorded={!!audio}
       sleep={sleepMinutes ? `${sleepMinutes} min` : 'Sleep off'} loading={loading} error={error} notice={notice} playing={playback === 'playing'}
-      previous={currentNumber > 1} next={Boolean(page && currentNumber < page.pageCount)}
+      previous={tracks.length > 1 && !syncTest ? part > 0 : currentNumber > 1}
+      next={tracks.length > 1 && !syncTest ? part + 1 < tracks.length : Boolean(page && currentNumber < page.pageCount)}
       onBack={leaveReader} onBookmark={togglePlayerBookmark}
+      onParts={audio && !syncTest ? () => setShowParts(true) : undefined}
       onPlay={playback === 'playing' ? pause : () => void start()}
       onRead={() => { restoreScroll.current = positionRef.current; setPlayer(false); }}
-      onPrevious={() => playerJump((chapter && chapter.page < currentNumber ? chapter.page : previousChapter?.page) ?? currentNumber - 1)}
-      onNext={() => playerJump(nextChapter?.page ?? currentNumber + 1)} onSeek={seek} onSpeed={changeSpeed}
+      onPrevious={() => tracks.length > 1 && !syncTest ? jumpPart(part - 1) : playerJump((chapter && chapter.page < currentNumber ? chapter.page : previousChapter?.page) ?? currentNumber - 1)}
+      onNext={() => tracks.length > 1 && !syncTest ? jumpPart(part + 1) : playerJump(nextChapter?.page ?? currentNumber + 1)} onSeek={seek} onSpeed={changeSpeed}
       onVoice={() => { if (active.current) pause(); onPickVoice(); }}
-      onSleep={() => {
-        const options = [0, 15, 30, 60];
-        const next = options[(options.indexOf(sleepMinutes) + 1) % options.length];
-        setSleepMinutes(next);
-        setSleepDeadline(next ? Date.now() + next * 60_000 : 0);
-      }} /> : <>
+      onSleep={changeSleepTimer} /> : <>
     {fullScreen && <StatusBar hidden />}
     {!fullScreen && <View style={[s.header, { borderBottomWidth: 1, borderBottomColor: c.border }]}>
       <IconButton name="arrow-back" label="Back" onPress={leaveReader} />
@@ -508,14 +1357,19 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
         <Txt kind="serif" size={21} lines={1}>{bookName || title.replace(/_+/g, ' ')}</Txt>
         {page && <Txt kind="mono" size={11} tone="muted">Page {currentNumber} of {page.pageCount} · {Math.round(progress)}%</Txt>}
       </View>
+      <IconButton name={narrationEnabled ? 'volume-up' : 'volume-off'} label={narrationEnabled ? 'Turn narration off' : 'Turn narration on'} onPress={toggleNarration} />
+      <IconButton name="edit-note" label="Highlights and notes" onPress={() => { if (active.current) pause(); setAnnotationView('list'); }} />
       <IconButton name="toc" label="Contents and page navigation" disabled={!page} onPress={() => { setPageInput(String(currentNumber)); setShowContents(true); }} />
     </View>}
-    <ScrollView ref={scroll} key={page?.index} contentContainerStyle={[s.content, { padding: 24, paddingTop: 24, gap: 18, width: '100%', maxWidth: 620, alignSelf: 'center' },
+    <ScrollView ref={scroll} key={page?.index} contentInsetAdjustmentBehavior="never"
+      onLayout={event => { viewport.current.height = event.nativeEvent.layout.height; }}
+      contentContainerStyle={[s.content, { padding: 24, paddingTop: 24, gap: 18, width: '100%', maxWidth: 620, alignSelf: 'center' },
       fullScreen && { paddingBottom: 78 }]} style={{ flex: 1 }}
       onContentSizeChange={() => {
         const saved = restoreScroll.current;
         if (!loading && saved && page?.index === saved.page) {
           restoreScroll.current = null;
+          viewport.current.y = saved.scrollY;
           scroll.current?.scrollTo({ y: saved.scrollY, animated: false });
         }
       }}
@@ -527,6 +1381,7 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
       }}
       scrollEventThrottle={32}
       onScroll={event => {
+        viewport.current.y = Math.max(0, event.nativeEvent.contentOffset.y);
         if (!loading && page && draggedPage.current === page.index && positionRef.current?.page === page.index) {
           updateProgress({ scrollY: Math.max(0, event.nativeEvent.contentOffset.y) });
         }
@@ -534,44 +1389,101 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
       {loading ? <ActivityIndicator accessibilityLabel="Extracting page text" color={c.text} /> : error ?
         <Txt tone="error">{error}</Txt> :
         page && <>
-          <View style={{ gap: 6 }}>
+          <View style={{ gap: 6, ...(audio && page.heading && liveMatch?.page === page.index && liveMatch.start === 0 && playback !== 'idle'
+            ? { backgroundColor: 'rgba(216,182,76,0.14)', borderRadius: 8 } : {}) }} onLayout={event => {
+            if (!page.heading) return;
+            const y = event.nativeEvent.layout.y;
+            paragraphY.current.set(page.index + ':0', y);
+            scrollToPassage(0, y);
+          }}>
             <Txt kind="mono" size={11} tone="muted" style={{ letterSpacing: 1.4, textTransform: 'uppercase' }}>{chapter ? `Chapter ${chapterIndex + 1}` : `Page ${currentNumber}`}</Txt>
             {(page.heading || (chapter?.page === currentNumber && chapter.title)) &&
-              <Txt kind="serif" size={35} selectable>{page.heading ? <SpokenText text={page.heading}
-                start={spokenOffset} length={wordLength} /> : chapter?.title}</Txt>}
+              <Txt kind="serif" size={35} selectable>{page.heading ? renderPassage(page.heading, 0, narrationEnabled) : chapter?.title}</Txt>}
           </View>
           {paragraphs.map((paragraph, index) => {
-            const highlighted = playback !== 'idle' && activeParagraph === index;
+            const highlighted = playback !== 'idle' && (audio ? liveMatch?.page === page.index : narrationEnabled) && activeParagraph === index;
             if (index === 0 && page.heading) return null;
-            return <View key={paragraph.start} onLayout={event => paragraphY.current.set(`${page.index}:${index}`, event.nativeEvent.layout.y)}
-              style={highlighted ? { borderRadius: 8, padding: 12, backgroundColor: c.raised, gap: 4 } : undefined}>
+            // Follow the paragraph after the narration card changes the layout.
+            const follow = highlighted && playback === 'playing';
+            return <Pressable key={`${paragraph.start}:${follow}`}
+              disabled={!audio}
+              accessibilityRole={audio ? 'button' : undefined}
+              accessibilityLabel={audio ? `Play from paragraph ${index + 1}` : undefined}
+              onPress={audio ? () => void jumpToParagraph(page, paragraph) : undefined}
+              onLayout={event => {
+              const { y, height } = event.nativeEvent.layout;
+              paragraphY.current.set(`${page.index}:${index}`, y);
+              scrollToPassage(index, y);
+              if (follow && viewport.current.height > 0) {
+                const visibleTop = viewport.current.y;
+                const visibleBottom = visibleTop + viewport.current.height - (fullScreen ? 60 : 12);
+                if (y >= visibleTop && y + height <= visibleBottom) return;
+                const scrollY = Math.max(0, y < visibleTop || height > visibleBottom - visibleTop - 24
+                  ? y - 24 : y + height - (visibleBottom - visibleTop));
+                draggedPage.current = null;
+                scroll.current?.scrollTo({ y: scrollY, animated: true });
+              }
+            }}
+              style={highlighted ? { borderRadius: 8, padding: 12, paddingLeft: 9, borderLeftWidth: 3,
+                borderLeftColor: '#D8B64C', backgroundColor: 'rgba(216,182,76,0.14)', gap: 4 } : undefined}>
               {highlighted && <View style={s.row}><Icon name="graphic-eq" size={16} /><Txt kind="mono" size={10} tone="muted">{playback === 'playing' ? 'NARRATING' : 'PAUSED'}</Txt></View>}
               <Txt kind="serif" size={23} style={{ lineHeight: 33 }} selectable>
-                {highlighted ? <SpokenText text={paragraph.text} start={spokenOffset - paragraph.start} length={wordLength} /> : paragraph.text}
+                {renderPassage(paragraph.text, paragraph.start, highlighted)}
               </Txt>
-            </View>;
+            </Pressable>;
           })}
           {!page.text && <Txt tone="muted">This page has no selectable text. Scanned pages need OCR.</Txt>}
           <View style={[s.row, s.between, { borderTopWidth: 1, borderTopColor: c.border, paddingTop: 14 }]}>
-            <Button secondary icon="chevron-left" label={previousChapter ? 'Prev. ch.' : 'Prev. page'} disabled={currentNumber === 1} onPress={() => jumpTo(previousChapter?.page ?? currentNumber - 1)} />
+            <Button secondary icon="chevron-left" label={previousChapter ? 'Prev. ch.' : 'Prev. page'} disabled={currentNumber === 1}
+              onPress={() => previousChapter ? void jumpToChapter(previousChapter.page) : jumpTo(currentNumber - 1)} />
             <Txt kind="mono" size={10} tone="muted">{chapter ? `${chapterIndex + 1} of ${contents?.length}` : `${currentNumber} / ${page.pageCount}`}</Txt>
             {currentNumber === page.pageCount ?
               <Button secondary icon="check" label={isFinished(positionRef.current) ? 'Finished' : 'Finish book'}
                 disabled={isFinished(positionRef.current) || playback === 'playing'} onPress={finishBook} /> :
-              <Button secondary icon="chevron-right" label={nextChapter ? 'Next ch.' : 'Next page'} onPress={() => jumpTo(nextChapter?.page ?? currentNumber + 1)} />}
+              <Button secondary icon="chevron-right" label={nextChapter ? 'Next ch.' : 'Next page'}
+                onPress={() => nextChapter ? void jumpToChapter(nextChapter.page) : jumpTo(currentNumber + 1)} />}
           </View>
         </>}
     </ScrollView>
-    {!fullScreen && page && !error && <View style={[s.dock, { backgroundColor: c.card, borderTopColor: c.border }]}>
-      <View accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: Math.round(progress) }} style={{ height: 4, borderRadius: 2, backgroundColor: c.border }}>
-        <View style={{ height: 4, borderRadius: 2, width: `${progress}%`, backgroundColor: c.text }} />
+    {!fullScreen && narrationEnabled && page && !error && <View style={[s.dock, { backgroundColor: c.card, borderTopColor: c.border }]}>
+      <View accessible accessibilityRole="adjustable" accessibilityLabel={audio ? 'Seek in audiobook' : 'Seek in narration'}
+        accessibilityValue={{ min: 0, max: 100, now: Math.round(displayedSeekProgress) }}
+        accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+        onAccessibilityAction={event => seek((seekProgress + (event.nativeEvent.actionName === 'increment' ? 5 : -5)) / 100)}
+        onLayout={event => { progressWidth.current = event.nativeEvent.layout.width; }}
+        onStartShouldSetResponder={() => true}
+        onResponderGrant={({ nativeEvent }) => {
+          scrubOrigin.current = { local: nativeEvent.locationX, page: nativeEvent.pageX };
+          setScrubFraction(scrubAt(nativeEvent.pageX) ?? null);
+        }}
+        onResponderMove={({ nativeEvent }) => setScrubFraction(scrubAt(nativeEvent.pageX) ?? null)}
+        onResponderRelease={({ nativeEvent }) => {
+          const fraction = scrubAt(nativeEvent.pageX);
+          scrubOrigin.current = null;
+          setScrubFraction(null);
+          if (fraction !== undefined) seek(fraction);
+        }}
+        onResponderTerminate={() => { scrubOrigin.current = null; setScrubFraction(null); }}
+        style={[{ height: 30, paddingHorizontal: 7, justifyContent: 'center' },
+          Platform.OS === 'web' && ({ touchAction: 'none', cursor: 'pointer' } as ViewStyle)]}>
+        <View pointerEvents="none" style={{ height: 4, borderRadius: 2, backgroundColor: c.border }}>
+          <View style={{ height: 4, borderRadius: 2, width: `${displayedSeekProgress}%`, backgroundColor: c.text }} />
+          <View style={{ position: 'absolute', top: -5, left: `${displayedSeekProgress}%`, marginLeft: -7,
+            width: 14, height: 14, borderRadius: 7, backgroundColor: c.text }} />
+        </View>
+      </View>
+      <View style={[s.row, { justifyContent: 'space-between' }]}>
+        <Pressable accessibilityRole={audio && !syncTest ? 'button' : undefined} accessibilityLabel={audio && !syncTest ? `Choose audiobook part, current part ${part + 1}` : undefined}
+          disabled={!audio || syncTest} onPress={() => setShowParts(true)}>
+          <Txt kind="mono" size={11} tone="muted">{audio ? `${formatTime(audioStatus.currentTime)} / ${formatTime(audioDuration)} · Part ${part + 1}` : `${pageTime} · Page estimate`}</Txt>
+        </Pressable>
+        <Txt kind="mono" size={11} tone="muted">{Math.round(progress)}% of book</Txt>
       </View>
       {!!notice && <Txt size={13} tone="muted" accessibilityLiveRegion="polite">{notice}</Txt>}
       <View style={[s.row, { gap: 0 }]}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Narration controls" accessibilityState={{ expanded: showAudio }}
-          onPress={() => setShowAudio(!showAudio)} style={[s.center, { flex: 1, minHeight: 44 }]}>
+        <View style={[s.center, { flex: 1, minHeight: 44 }]}>
           <Txt kind="mono" size={11} tone="muted">{rate}×</Txt>
-        </Pressable>
+        </View>
         <View style={[s.center, { flex: 1 }]}><IconButton name="skip-previous" label="Previous paragraph" disabled={loading || activeParagraph <= 0} onPress={() => skipParagraph(-1)} /></View>
         <View style={[s.center, { flex: 1 }]}>
         <Pressable accessibilityRole="button" accessibilityLabel={playback === 'playing' ? 'Pause narration' : 'Play narration'} accessibilityState={{ disabled: loading }}
@@ -583,25 +1495,28 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
         <View style={[s.center, { flex: 1 }]}><IconButton name="skip-next" label="Next paragraph" disabled={loading || activeParagraph >= paragraphs.length - 1} onPress={() => skipParagraph(1)} /></View>
         <View style={[s.center, { flex: 1 }]}><IconButton name="open-in-full" label="Enter full-screen reading" onPress={() => setFullScreen(true)} /></View>
       </View>
-      {showAudio && <View style={[s.row, { gap: 8 }]}>
-        <View style={s.copy}><Button secondary label={`${rate}× Speed`} disabled={playback === 'playing'} onPress={() => setRateOverride(speeds[(speeds.indexOf(rate) + 1) % speeds.length])} /></View>
-        <View style={s.copy}><Button secondary label="Voice" disabled={playback === 'playing'} onPress={onPickVoice} /></View>
-        <View style={s.copy}><Button secondary label="Stop" disabled={playback === 'idle'} onPress={() => {
-          interrupt();
-          offset.current = 0;
-          setSpokenOffset(0);
-          setWordLength(0);
-          updateProgress({ spokenOffset: 0 });
-          setPlayback('idle');
-        }} /></View>
-        <IconButton name="headphones" label="Open audiobook player" onPress={() => setPlayer(true)} />
-      </View>}
     </View>}
-    {fullScreen && <View style={{ position: 'absolute', right: 16, bottom: 12, borderRadius: 24, borderWidth: 1,
+    {fullScreen && <View style={{ position: 'absolute', right: 16, bottom: 12, borderRadius: 24, borderWidth: 1, flexDirection: 'row', alignItems: 'center',
       borderColor: c.border, backgroundColor: c.card, zIndex: 1 }}>
+      {page && !loading && !error && <Txt kind="mono" size={11} tone="muted" style={{ paddingLeft: 14 }}>{pageTime} · {Math.round(progress)}%</Txt>}
+      <IconButton name={narrationEnabled ? 'volume-up' : 'volume-off'} label={narrationEnabled ? 'Turn narration off' : 'Turn narration on'} onPress={toggleNarration} />
       <IconButton name="close-fullscreen" label="Exit full-screen reading" onPress={() => setFullScreen(false)} />
     </View>}
     </>}
+    <Modal visible={showParts} presentationStyle="pageSheet" animationType="slide" onRequestClose={() => setShowParts(false)}>
+      <SafeAreaView style={{ flex: 1, backgroundColor: c.bg }}>
+        <View style={s.header}><Txt kind="serif" size={25}>Audiobook Parts</Txt><Button secondary label="Done" onPress={() => setShowParts(false)} /></View>
+        <FlatList data={attachment.parts} keyExtractor={entry => entry.name} contentContainerStyle={s.content}
+          renderItem={({ item, index }) => <View style={[s.row, { gap: 8, minHeight: 48 }]}>
+            <View style={s.copy}>
+              <Txt lines={1}>{index + 1}. {item.label ?? item.name}</Txt>
+              <Txt size={11} tone="muted">{index === part ? 'Current part' : item.match ? `PDF page ${item.match.page + 1}` : 'Start unchecked or uncertain'}</Txt>
+            </View>
+            <IconButton name="play-arrow" label={`Play part ${index + 1}`} onPress={() => void playPart(index)} />
+            <IconButton name="replay" label={`Restart part ${index + 1}`} onPress={() => void playPart(index, true)} />
+          </View>} />
+      </SafeAreaView>
+    </Modal>
     <Modal visible={showContents} presentationStyle="pageSheet" animationType="slide" onRequestClose={() => setShowContents(false)}>
       <SafeAreaView style={{ flex: 1, backgroundColor: c.bg }}>
         <View style={s.header}><Txt kind="serif" size={25}>Contents</Txt><Button secondary label="Done" onPress={() => setShowContents(false)} /></View>
@@ -613,11 +1528,22 @@ export default function Reader({ file, title, initialPage, autoPlay, preferences
         </View>
         <FlatList data={contents ?? []} keyExtractor={(item, index) => `${item.page}:${index}`} contentContainerStyle={{ paddingHorizontal: 20 }}
           ListEmptyComponent={<Txt tone="muted" size={13} style={{ paddingVertical: 14 }}>{contents ? 'This PDF has no embedded chapter list.' : 'Loading chapter list…'}</Txt>}
-          renderItem={({ item }) => <Pressable accessibilityRole="button" onPress={() => jumpTo(item.page)}
+          renderItem={({ item }) => <Pressable accessibilityRole="button" onPress={() => void jumpToChapter(item.page, item.title)}
             style={[s.row, s.between, { paddingVertical: 14, borderTopWidth: 1, borderTopColor: c.border }]}>
             <View style={s.copy}><Txt>{item.title}</Txt></View><Txt kind="mono" size={11} tone="muted">{item.page}</Txt>
           </Pressable>} />
       </SafeAreaView>
+    </Modal>
+    <Modal visible={!!annotationView} presentationStyle="pageSheet" animationType="slide" onRequestClose={() => setAnnotationView(undefined)}>
+      {annotationView === 'select' && page ?
+        <PassageSelection first={page} count={page.pageCount} readPage={readPage}
+          onClose={() => setAnnotationView('list')} onChoose={createAnnotation} /> :
+        annotationView === 'edit' && draft ?
+          <AnnotationEditor key={draft.item.id} {...draft} onClose={() => setAnnotationView('list')}
+            onSaved={() => { refreshAnnotations(); setAnnotationView('list'); }} /> :
+          <HighlightsNotes items={annotations} onClose={() => setAnnotationView(undefined)}
+            onOpen={openAnnotation} onEdit={item => { setDraft({ item, existing: true }); setAnnotationView('edit'); }}
+            onSelect={page?.text && !loading ? () => setAnnotationView('select') : undefined} />}
     </Modal>
   </>;
 }

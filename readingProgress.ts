@@ -1,7 +1,7 @@
 import { Directory, File, Paths } from 'expo-file-system';
 import { writeAsStringAsync } from 'expo-file-system/legacy';
 
-export type ReadingProgress = { page: number; scrollY: number; spokenOffset: number; pageCount?: number; pageTextLength?: number; updatedAt?: number; listenedAt?: number; finished?: boolean };
+export type ReadingProgress = { page: number; scrollY: number; spokenOffset: number; pageCount?: number; pageTextLength?: number; updatedAt?: number; listenedAt?: number; finished?: boolean; audioUri?: string; audioSeconds?: number; audioParts?: Record<string, number> };
 
 export function isFinished(progress: ReadingProgress | null, totalPages = progress?.pageCount) {
   if (!progress) return false;

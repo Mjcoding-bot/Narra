@@ -1,5 +1,5 @@
 import type { File } from 'expo-file-system';
-import { useContext, useState } from 'react';
+import { useContext, useState, type ReactNode } from 'react';
 import { Alert, Pressable, ScrollView, View } from 'react-native';
 import { loadBookInfo } from './bookInfo';
 import { Cover } from './BookScreens';
@@ -19,8 +19,8 @@ const duration = (ms: number) => {
 };
 const sessionTime = (session: ListeningSession) => Object.values(session.days).reduce((total, ms) => total + ms, 0);
 
-export default function ActivityScreen({ books, onBack, onListen }: {
-  books: File[]; onBack: () => void; onListen: (file: File, page: number) => void;
+export default function ActivityScreen({ books, onListen, renderHeader }: {
+  books: File[]; onListen: (file: File, page: number) => void; renderHeader: (action: ReactNode) => ReactNode;
 }) {
   const c = useContext(Theme);
   const [{ sessions, goal }, setActivity] = useState(getListeningActivity);
@@ -28,7 +28,7 @@ export default function ActivityScreen({ books, onBack, onListen }: {
   const [selectedDay, setSelectedDay] = useState(0);
   const [filter, setFilter] = useState<string | null>(null);
   const [filterOpen, setFilterOpen] = useState(false);
-  const [historyLimit, setHistoryLimit] = useState(12);
+  const [showAllSessions, setShowAllSessions] = useState(false);
   const today = dayKey(offsetDay(0));
   const cutoff = period === 'This Week' ? dayKey(offsetDay(6)) : period === '30 Days' ? dayKey(offsetDay(29)) : '';
   const byDay = new Map<string, number>();
@@ -68,6 +68,7 @@ export default function ActivityScreen({ books, onBack, onListen }: {
   const elapsedDays = firstDay ? Math.max(1, (calendarDay(today) - calendarDay(firstDay)) / 86_400_000 + 1) : 1;
   const averageDays = period === 'This Week' ? 7 : period === '30 Days' ? 30 : elapsedDays;
   const filteredHistory = history.filter(session => !filter || session.name === filter);
+  const visibleHistory = showAllSessions ? filteredHistory : filteredHistory.slice(0, 5);
 
   async function updateGoal(minutes: number) {
     try {
@@ -80,22 +81,19 @@ export default function ActivityScreen({ books, onBack, onListen }: {
 
   const pill = { paddingHorizontal: 10, borderRadius: 18, borderWidth: 1, borderColor: c.border, backgroundColor: c.raised };
   return <>
-    <View style={s.header}>
-      <IconButton name="arrow-back" label="Back to Home" onPress={onBack} />
-      <View style={s.copy}><Txt kind="strong" tone="muted" size={10} style={{ letterSpacing: 1.4 }}>NARRA</Txt>
-        <Txt kind="serifStrong" size={31}>Activity</Txt></View>
-      <Pressable accessibilityRole="button" accessibilityLabel={`Daily goal, ${goal} minutes`}
+    {renderHeader(
+      <Pressable accessibilityRole="button" accessibilityLabel={`Change daily goal, currently ${goal} minutes`}
         onPress={() => Alert.alert('Daily listening goal', undefined, [15, 30, 60].map(minutes => ({
           text: `${minutes} minutes`, onPress: () => void updateGoal(minutes),
         })).concat([{ text: 'Cancel', onPress: () => {} }]))}
-        style={[s.row, pill, { minHeight: 38, gap: 5 }]}>
+        style={[s.row, pill, { minHeight: 44, gap: 5 }]}>
         <Icon name="flag" size={15} /><Txt kind="mono" size={11}>Goal {goal}m</Txt>
       </Pressable>
-    </View>
+    )}
     <ScrollView style={{ flex: 1 }} contentContainerStyle={[s.content, { gap: 17, paddingTop: 8 }]}>
       <View style={{ flexDirection: 'row', padding: 4, borderRadius: 24, borderWidth: 1, borderColor: c.border, backgroundColor: c.raised }}>
         {periods.map(option => <Pressable key={option} accessibilityRole="tab" accessibilityState={{ selected: period === option }}
-          onPress={() => { setPeriod(option); setFilter(null); setHistoryLimit(12); }} style={[s.center, { flex: 1, minHeight: 36, borderRadius: 20,
+          onPress={() => { setPeriod(option); setFilter(null); setShowAllSessions(false); }} style={[s.center, { flex: 1, minHeight: 36, borderRadius: 20,
             backgroundColor: period === option ? c.border : 'transparent' }]}>
           <Txt kind={period === option ? 'strong' : 'body'} tone={period === option ? 'text' : 'muted'} size={12}>{option}</Txt>
         </Pressable>)}
@@ -142,12 +140,12 @@ export default function ActivityScreen({ books, onBack, onListen }: {
         {filterOpen && <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
           {([[null, 'All Books'], ...filterOptions] as [string | null, string][]).map(([name, title]) =>
             <Pressable key={name ?? 'all'} accessibilityRole="button" accessibilityState={{ selected: filter === name }}
-              onPress={() => { setFilter(name); setFilterOpen(false); setHistoryLimit(12); }} style={[s.center, pill, { minHeight: 36, maxWidth: 190, backgroundColor: filter === name ? c.border : c.raised }]}>
+              onPress={() => { setFilter(name); setFilterOpen(false); setShowAllSessions(false); }} style={[s.center, pill, { minHeight: 36, maxWidth: 190, backgroundColor: filter === name ? c.border : c.raised }]}>
               <Txt size={11} lines={1}>{title}</Txt>
             </Pressable>)}
         </ScrollView>}
         {filteredHistory.length ? <View style={{ backgroundColor: c.card, borderColor: c.border, borderWidth: 1, borderRadius: 12 }}>
-          {filteredHistory.slice(0, historyLimit).map((session, index) => {
+          {visibleHistory.map((session, index) => {
             const file = booksByName.get(session.name);
             const date = new Date(session.startedAt);
             const chapter = session.chapters[0]?.page;
@@ -160,8 +158,10 @@ export default function ActivityScreen({ books, onBack, onListen }: {
             </View>;
           })}
         </View> : <Card><Txt tone="muted" size={13}>Your listening sessions will appear here after you play an audiobook.</Txt></Card>}
-        {filteredHistory.length > historyLimit && <Pressable accessibilityRole="button" onPress={() => setHistoryLimit(historyLimit + 12)}
-          style={[s.center, pill, { minHeight: 44 }]}><Txt size={13}>Show More Sessions</Txt></Pressable>}
+        {filteredHistory.length > 5 && <Pressable accessibilityRole="button" accessibilityState={{ expanded: showAllSessions }}
+          onPress={() => setShowAllSessions(!showAllSessions)} style={[s.center, pill, { minHeight: 42 }]}>
+          <Txt kind="strong" size={13}>{showAllSessions ? 'Show Less' : 'See More'}</Txt>
+        </Pressable>}
       </View>
     </ScrollView>
   </>;

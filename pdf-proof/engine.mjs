@@ -171,6 +171,37 @@ globalThis.narraPdfReceive = async message => {
       send({ type: 'document', pages: pdf.numPages, title, author, worker: typeof Worker !== 'undefined' && worker.port instanceof Worker });
     } else if (message.type === 'page') {
       send({ type: 'page', number: message.number, ...await readPage(message.number) });
+    } else if (message.type === 'scan-all') {
+      const skipped = new Set(Array.isArray(message.skipPages) ? message.skipPages : []);
+      for (let number = 1; number <= pdf.numPages; number++) {
+        if (skipped.has(number)) continue;
+        send({ type: 'scan-progress', number, total: pdf.numPages });
+        send({ type: 'page', number, ...await readPage(number) });
+      }
+      send({ type: 'scan-complete', pages: pdf.numPages });
+    } else if (message.type === 'search') {
+      const query = message.query.trim().toLocaleLowerCase();
+      const matches = [];
+      for (let page = 1; query && page <= pdf.numPages; page++) {
+        const { text } = await readPage(page);
+        const index = text.toLocaleLowerCase().indexOf(query);
+        if (index >= 0) matches.push({ page, excerpt: text.slice(Math.max(0, index - 35), index + query.length + 45) });
+      }
+      send({ type: 'matches', matches });
+    } else if (message.type === 'render') {
+      const page = await pdf.getPage(message.number);
+      const size = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: Math.min(2, 1400 / Math.max(size.width, size.height)) });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      try {
+        await page.render({ canvas, viewport }).promise;
+        send({ type: 'rendered', number: message.number, uri: canvas.toDataURL('image/jpeg', 0.86), width: canvas.width, height: canvas.height });
+      } finally {
+        canvas.width = canvas.height = 0;
+        page.cleanup();
+      }
     } else if (message.type === 'contents') {
       const entries = [];
       try {

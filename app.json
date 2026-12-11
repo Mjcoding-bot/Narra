@@ -2,9 +2,19 @@
   "expo": {
     "name": "Narra",
     "slug": "narra",
+    "icon": "./assets/narra-icon.png",
+    "web": { "bundler": "metro", "favicon": "./public/narra-192.png" },
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
-    "ios": { "bundleIdentifier": "com.narra.reader" }
+    "ios": {
+      "bundleIdentifier": "com.narra.reader",
+      "infoPlist": {
+        "UIBackgroundModes": ["audio"]
+      }
+    },
+    "plugins": [
+      "expo-sharing"
+    ]
   }
 }

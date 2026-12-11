@@ -1,6 +1,6 @@
 import type { File } from 'expo-file-system';
 import { useContext, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, ScrollView, TextInput, View } from 'react-native';
 import type { BookInfo } from './bookInfo';
 import { Cover } from './BookScreens';
 import { Card, Icon, IconButton, styles as s, Theme, Txt, type IconName } from './ui';
@@ -11,14 +11,17 @@ const time = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.flo
 export default function AudiobookPlayer(props: {
   file: File; info: BookInfo; title: string; subtitle: string; paragraph?: string; transcript: string;
   fraction: number; duration: number; rate: number; voice: string; sleep: string; playing: boolean;
-  loading: boolean; error: string; notice: string; previous: boolean; next: boolean;
+  loading: boolean; error: string; notice: string; previous: boolean; next: boolean; recorded?: boolean;
   onBack: () => void; onBookmark: () => void; onPlay: () => void; onRead: () => void;
+  onParts?: () => void;
   onPrevious: () => void; onNext: () => void; onSeek: (fraction: number) => void;
   onSpeed: () => void; onVoice: () => void; onSleep: () => void;
   wordStart: number; wordLength: number; paragraphStart: number;
 }) {
   const c = useContext(Theme);
   const [expanded, setExpanded] = useState(false);
+  const [timeEntry, setTimeEntry] = useState(false);
+  const [timeValue, setTimeValue] = useState('');
   const trackWidth = useRef(0);
   const busy = props.loading || !!props.error;
   const elapsed = props.duration * props.fraction;
@@ -42,7 +45,10 @@ export default function AudiobookPlayer(props: {
       <View style={s.centered}>
         <Cover book={props.file} info={props.info} width={190} radius={18} />
         <Txt kind="serifStrong" size={30} style={s.centerText}>{props.title}</Txt>
-        {!!props.subtitle && <Txt size={13} tone="muted" style={s.centerText}>{props.subtitle}</Txt>}
+        {!!props.subtitle && (props.onParts ?
+          <Pressable accessibilityRole="button" accessibilityLabel={`Choose audiobook part, ${props.subtitle}`} onPress={props.onParts}>
+            <Txt size={13} tone="muted" style={s.centerText}>{props.subtitle} ▾</Txt>
+          </Pressable> : <Txt size={13} tone="muted" style={s.centerText}>{props.subtitle}</Txt>)}
       </View>
       <Card>
         <View style={[s.row, s.between]}>
@@ -61,7 +67,7 @@ export default function AudiobookPlayer(props: {
     </ScrollView>
     <View style={[s.dock, { borderTopColor: c.border, backgroundColor: c.bg }]}>
       {!!props.notice && <Txt tone="muted" size={12}>{props.notice}</Txt>}
-      <Pressable disabled={busy || !props.duration} accessibilityRole="adjustable" accessibilityLabel="Position on this page"
+      <Pressable disabled={busy || !props.duration} accessibilityRole="adjustable" accessibilityLabel={props.recorded ? 'Position in audiobook' : 'Position on this page'}
         accessibilityValue={{ min: 0, max: 100, now: Math.round(props.fraction * 100) }}
         accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
         onAccessibilityAction={event => props.onSeek(props.fraction + (event.nativeEvent.actionName === 'increment' ? 0.1 : -0.1))}
@@ -72,8 +78,10 @@ export default function AudiobookPlayer(props: {
           <View style={{ width: `${props.fraction * 100}%`, height: 5, borderRadius: 3, backgroundColor: c.text }} />
         </View>
       </Pressable>
-      <View style={[s.row, s.between]}><Txt kind="mono" tone="muted" size={10}>~{time(elapsed)}</Txt>
-        <Txt kind="mono" tone="muted" size={10}>Page estimate</Txt><Txt kind="mono" tone="muted" size={10}>−{time(props.duration - elapsed)}</Txt></View>
+      <View style={[s.row, s.between]}><Pressable accessibilityRole="button" accessibilityLabel="Jump to time" onPress={() => { setTimeValue(time(elapsed)); setTimeEntry(true); }}>
+          <Txt kind="mono" tone="muted" size={10}>{props.recorded ? '' : '~'}{time(elapsed)}</Txt>
+        </Pressable>
+        <Txt kind="mono" tone="muted" size={10}>{props.recorded ? 'Audiobook' : 'Page estimate'}</Txt><Txt kind="mono" tone="muted" size={10}>−{time(Math.max(0, props.duration - elapsed))}</Txt></View>
       <View style={[s.row, s.between, { gap: 0, paddingTop: 6 }]}>
         <IconButton name="skip-previous" label="Previous chapter or page" disabled={busy || !props.previous} onPress={props.onPrevious} />
         <IconButton name="replay-10" label="Back about ten seconds" disabled={busy || !props.duration} onPress={() => props.onSeek((elapsed - 10) / props.duration)} />
@@ -87,9 +95,27 @@ export default function AudiobookPlayer(props: {
     </View>
     <View style={[s.dock, s.row, { backgroundColor: c.card, borderTopColor: c.border }]}>
       {utility('speed', `${props.rate}×`, 'Change narration speed', props.onSpeed)}
-      {utility('record-voice-over', props.voice, 'Choose narration voice', props.onVoice)}
+      {!props.recorded && utility('record-voice-over', props.voice, 'Choose narration voice', props.onVoice)}
       {utility('bedtime', props.sleep, 'Change sleep timer', props.onSleep)}
       {utility('menu-book', 'Read', 'Open reading screen', props.onRead)}
     </View>
+    <Modal visible={timeEntry} transparent animationType="fade" onRequestClose={() => setTimeEntry(false)}>
+      <View style={[s.center, { flex: 1, padding: 28, backgroundColor: '#0009' }]}>
+        <Card><Txt kind="strong">Jump to time</Txt>
+          <TextInput value={timeValue} onChangeText={setTimeValue} keyboardType="numbers-and-punctuation" placeholder="m:ss" placeholderTextColor={c.muted}
+            accessibilityLabel="Time to seek to" style={{ color: c.text, borderWidth: 1, borderColor: c.border, borderRadius: 10, padding: 12, marginVertical: 14 }} />
+          <View style={[s.row, s.between]}>
+            <Pressable accessibilityRole="button" onPress={() => setTimeEntry(false)}><Txt>Cancel</Txt></Pressable>
+            <Pressable accessibilityRole="button" onPress={() => {
+              const value = timeValue.trim();
+              const pieces = value.split(':').map(Number);
+              const seconds = pieces.length === 2 ? pieces[0] * 60 + pieces[1] : Number(value);
+              if (Number.isFinite(seconds) && seconds >= 0 && seconds <= props.duration) props.onSeek(seconds / props.duration);
+              setTimeEntry(false);
+            }}><Txt kind="strong">Go</Txt></Pressable>
+          </View>
+        </Card>
+      </View>
+    </Modal>
   </>;
 }

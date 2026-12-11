@@ -6,6 +6,7 @@ export type ListeningSession = {
   days: Record<string, number>; chapters: { day: string; page: number }[];
 };
 type Activity = { goal: number; sessions: ListeningSession[] };
+export const MAX_LISTENING_SESSIONS = 100;
 const activityFile = () => new File(Paths.document, 'listening-activity.json');
 let cache: Activity | undefined;
 let writing: Promise<unknown> = Promise.resolve();
@@ -21,7 +22,9 @@ export function getListeningActivity() {
     if (file.exists) {
       const value = JSON.parse(file.textSync());
       if (Array.isArray(value.sessions)) {
-        cache = { sessions: value.sessions, goal: Number.isFinite(value.goal) && value.goal > 0 ? value.goal : 30 };
+        const sessions = [...value.sessions].sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_LISTENING_SESSIONS);
+        cache = { sessions, goal: Number.isFinite(value.goal) && value.goal > 0 ? value.goal : 30 };
+        if (sessions.length !== value.sessions.length) void saveActivity(cache).catch(() => {});
         return cache;
       }
     }
@@ -32,14 +35,18 @@ export function getListeningActivity() {
 }
 
 function saveActivity(next: Activity) {
-  cache = next;
-  const snapshot = JSON.stringify(next);
+  cache = { ...next, sessions: [...next.sessions].sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_LISTENING_SESSIONS) };
+  const snapshot = JSON.stringify(cache);
   writing = writing.catch(() => {}).then(() => writeAsStringAsync(activityFile().uri, snapshot));
   return writing;
 }
 
 export function setListeningGoal(goal: number) {
   return saveActivity({ ...getListeningActivity(), goal });
+}
+
+export function replaceListeningActivity(activity: { goal: number; sessions: ListeningSession[] }) {
+  return saveActivity(activity);
 }
 
 export function createListeningTracker(name: string, title: string, rate: number) {

@@ -3,3 +3,5 @@ node_modules/
 dist/
 pdf-proof/generated/
 pdf-proof/fixtures/
+dist-web/
+public/sync-test/vendor/
