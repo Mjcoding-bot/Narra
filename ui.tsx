@@ -1,11 +1,16 @@
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { createContext, useContext, type ComponentProps, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View, type StyleProp, type TextProps, type TextStyle } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type TextProps, type TextStyle } from 'react-native';
 
 export const dark = { bg: '#121214', card: '#1A1A1D', raised: '#222226', border: '#323236', text: '#F4F4F5', muted: '#B8B8BE', ink: '#121214', error: '#FFB4AB' };
 export const light = { bg: '#FAFAFA', card: '#F4F4F5', raised: '#EFEFF1', border: '#D4D4D8', text: '#18181B', muted: '#52525B', ink: '#FFFFFF', error: '#BA1A1A' };
 export const Theme = createContext(dark);
 export type IconName = ComponentProps<typeof MaterialIcons>['name'];
+export const desktopRailWidth = 256;
+
+export function useDesktopLayout() {
+  return useWindowDimensions().width >= 1024 && Platform.OS === 'web';
+}
 
 const fonts = { body: 'Commissioner', strong: 'CommissionerSemiBold', serif: 'CrimsonPro', serifStrong: 'CrimsonProSemiBold', mono: 'SourceCodePro' };
 
@@ -59,4 +64,5 @@ export const styles = StyleSheet.create({
   content: { paddingHorizontal: 20, paddingTop: 16, paddingBottom: 24, gap: 24 },
   dock: { paddingHorizontal: 20, paddingVertical: 12, borderTopWidth: 1, gap: 8 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 18 },
+  desktopColumns: { flexDirection: 'row', gap: 24 },
 });

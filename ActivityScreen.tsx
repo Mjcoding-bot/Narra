@@ -4,7 +4,7 @@ import { Alert, Pressable, ScrollView, View } from 'react-native';
 import { loadBookInfo } from './bookInfo';
 import { Cover } from './BookScreens';
 import { dayKey, getListeningActivity, setListeningGoal, type ListeningSession } from './listeningActivity';
-import { Card, Icon, IconButton, Section, styles as s, Theme, Txt } from './ui';
+import { Card, Icon, IconButton, Section, styles as s, Theme, Txt, useDesktopLayout } from './ui';
 
 const periods = ['This Week', '30 Days', 'All Time'] as const;
 const offsetDay = (offset: number) => {
@@ -23,6 +23,7 @@ export default function ActivityScreen({ books, onListen, renderHeader }: {
   books: File[]; onListen: (file: File, page: number) => void; renderHeader: (action: ReactNode) => ReactNode;
 }) {
   const c = useContext(Theme);
+  const desktop = useDesktopLayout();
   const [{ sessions, goal }, setActivity] = useState(getListeningActivity);
   const [period, setPeriod] = useState<(typeof periods)[number]>('This Week');
   const [selectedDay, setSelectedDay] = useState(0);
@@ -91,14 +92,16 @@ export default function ActivityScreen({ books, onListen, renderHeader }: {
       </Pressable>
     )}
     <ScrollView style={{ flex: 1 }} contentContainerStyle={[s.content, { gap: 17, paddingTop: 8 }]}>
-      <View style={{ flexDirection: 'row', padding: 4, borderRadius: 24, borderWidth: 1, borderColor: c.border, backgroundColor: c.raised }}>
+      <View style={{ flexDirection: 'row', padding: 4, borderRadius: 24, borderWidth: 1, borderColor: c.border, backgroundColor: c.raised,
+        width: desktop ? 320 : '100%', alignSelf: desktop ? 'flex-end' : 'stretch' }}>
         {periods.map(option => <Pressable key={option} accessibilityRole="tab" accessibilityState={{ selected: period === option }}
           onPress={() => { setPeriod(option); setFilter(null); setShowAllSessions(false); }} style={[s.center, { flex: 1, minHeight: 36, borderRadius: 20,
             backgroundColor: period === option ? c.border : 'transparent' }]}>
           <Txt kind={period === option ? 'strong' : 'body'} tone={period === option ? 'text' : 'muted'} size={12}>{option}</Txt>
         </Pressable>)}
       </View>
-      <Card>
+      <View style={desktop ? s.desktopColumns : { gap: 17 }}>
+      <View style={desktop && { flex: 5, minWidth: 0 }}><Card>
         <View style={[s.row, s.between]}>
           <Txt tone="muted" size={13}>Time Listened</Txt>
           <View style={[s.row, pill, { gap: 4, paddingVertical: 4 }]}>
@@ -111,8 +114,8 @@ export default function ActivityScreen({ books, onListen, renderHeader }: {
             ['Avg Speed', total ? `${(weightedSpeed / total).toFixed(2)}×` : '—']].map(([label, value]) =>
             <View key={label} style={s.copy}><Txt size={11} tone="muted">{label}</Txt><Txt kind="mono" size={13}>{value}</Txt></View>)}
         </View>
-      </Card>
-      <Card>
+      </Card></View>
+      <View style={desktop && { flex: 7, minWidth: 0 }}><Card>
         <Section compact title="Daily Rhythm" detail={`${selected.offset === 0 ? 'Today' : selected.date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · ${duration(selected.ms)}`} />
         <View style={[s.row, { alignItems: 'flex-end', gap: 6 }]}>
           {daily.map(({ date, ms, offset }) => <Pressable key={offset} onPress={() => setSelectedDay(offset)}
@@ -129,7 +132,8 @@ export default function ActivityScreen({ books, onListen, renderHeader }: {
           <Txt size={11} tone="muted">Last 7 days</Txt>
           <Txt kind="mono" size={10} tone="muted">{metGoal}/7 met {goal}m goal</Txt>
         </View>
-      </Card>
+      </Card></View>
+      </View>
       <View style={s.stack}>
         <View style={[s.row, s.between]}><Section compact title="Recent Sessions" />
           <Pressable accessibilityRole="button" accessibilityLabel="Filter sessions by book" accessibilityState={{ expanded: filterOpen }}
@@ -144,12 +148,14 @@ export default function ActivityScreen({ books, onListen, renderHeader }: {
               <Txt size={11} lines={1}>{title}</Txt>
             </Pressable>)}
         </ScrollView>}
-        {filteredHistory.length ? <View style={{ backgroundColor: c.card, borderColor: c.border, borderWidth: 1, borderRadius: 12 }}>
+        {filteredHistory.length ? <View style={desktop ? [s.grid, { gap: 12 }] :
+          { backgroundColor: c.card, borderColor: c.border, borderWidth: 1, borderRadius: 12 }}>
           {visibleHistory.map((session, index) => {
             const file = booksByName.get(session.name);
             const date = new Date(session.startedAt);
             const chapter = session.chapters[0]?.page;
-            return <View key={session.id} style={[s.row, { padding: 10, borderTopColor: c.border, borderTopWidth: index ? 1 : 0 }]}>
+            return <View key={session.id} style={[s.row, { padding: 10, borderTopColor: c.border, borderTopWidth: index ? 1 : 0 },
+              desktop && { width: '49%', borderRadius: 12, borderColor: c.border, backgroundColor: c.card, borderWidth: 1 }]}>
               {file ? <Cover book={file} info={loadBookInfo(file)} width={37} /> : <Icon name="menu-book" size={24} color={c.muted} />}
               <View style={s.copy}><Txt kind="serifStrong" size={17} lines={2}>{session.title}</Txt>
                 <Txt kind="mono" size={10} tone="muted">{chapter ? `Chapter starts on p. ${chapter}` : `Page ${session.firstPage + 1}`} · {duration(sessionTime(session))} · {date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</Txt>

@@ -5,14 +5,15 @@ import { CrimsonPro_400Regular } from '@expo-google-fonts/crimson-pro/400Regular
 import { CrimsonPro_600SemiBold } from '@expo-google-fonts/crimson-pro/600SemiBold';
 import { SourceCodePro_400Regular } from '@expo-google-fonts/source-code-pro/400Regular';
 import { useFonts } from 'expo-font';
-import { File } from 'expo-file-system';
+import { File, Paths } from 'expo-file-system';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Alert, Modal, Platform, Pressable, ScrollView, StatusBar, StyleSheet, Switch, View } from 'react-native';
+import { Alert, Image, Modal, Platform, Pressable, ScrollView, StatusBar, StyleSheet, Switch, View } from 'react-native';
 import OriginalPdf from './OriginalPdf';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { bookTitle, formatSize, importBook, isTextBook, listBooks } from './library';
+import { bookTitle, formatSize, importBook, isEpub, isTextBook, listBooks, storeBook } from './library';
 import { loadBookInfo, removeBookInfo, saveBookInfo } from './bookInfo';
-import { BookDetails, BooksContent, LibraryListeningBar, LibraryShelf, type BookOpenOptions, type LibraryFilter, type LibraryLayout, type LibrarySort } from './BookScreens';
+import { BookDetails, BooksContent, LibraryListeningBar, LibrarySearch, LibraryShelf, Pill, type BookOpenOptions, type LibraryFilter, type LibraryLayout, type LibrarySort } from './BookScreens';
+import DesktopImport from './DesktopImport';
 import CollectionsSection from './CollectionsSection';
 import BookActions from './BookActions';
 import { removeBookFromCollections } from './collections';
@@ -27,7 +28,7 @@ import { narrationTuning } from './narration';
 import { loadAppearance, saveAppearance } from './appPreferences';
 import { createBackup, estimateBackupSize, restoreBackup, shareBookPdf, type OperationProgress } from './backup';
 import { removeReadingProgress } from './readingProgress';
-import { Button, Card, dark, Icon, IconButton, light, Section, styles as s, Theme, Txt } from './ui';
+import { Button, Card, dark, desktopRailWidth, Icon, IconButton, light, Section, styles as s, Theme, Txt, useDesktopLayout } from './ui';
 
 const tabs = ['Home', 'Library', 'Import', 'Activity', 'Voices'] as const;
 const tabIcons = { Home: 'home', Library: 'menu-book', Activity: 'bar-chart', Voices: 'record-voice-over' } as const;
@@ -57,12 +58,14 @@ export default function App() {
   const importing = useRef(false);
   const [importOpen, setImportOpen] = useState(false);
   const [pickingFile, setPickingFile] = useState(false);
+  const [importError, setImportError] = useState('');
   const [opening, setOpening] = useState(false);
   const [originalPdf, setOriginalPdf] = useState<File | null>(null);
   const [libraryError, setLibraryError] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupProgress, setBackupProgress] = useState<OperationProgress | null>(null);
   const c = isLight ? light : dark;
+  const desktop = useDesktopLayout();
 
   function refreshLibrary() {
     try {
@@ -75,18 +78,29 @@ export default function App() {
 
   useEffect(refreshLibrary, []);
 
-  const showImport = () => setImportOpen(true);
+  const showImport = () => { setImportError(''); setImportOpen(true); };
   const closeImport = () => { if (!importing.current) setImportOpen(false); };
 
-  async function pickFile() {
+  async function pickFile(dropped?: globalThis.File) {
     if (importing.current) return;
     importing.current = true;
     setPickingFile(true);
+    setImportError('');
+    const staging = dropped ? new File(Paths.cache, `drop-${Date.now()}.pdf`) : undefined;
     try {
-      const file = await importBook();
+      let file: File | null;
+      if (dropped && staging && 'writeBlob' in staging && typeof staging.writeBlob === 'function') {
+        await staging.writeBlob(dropped);
+        file = await storeBook(staging, dropped.name);
+      } else {
+        file = await importBook();
+      }
       if (file) finishImport(file);
     } catch (error) {
-      Alert.alert('Could not import PDF', error instanceof Error ? error.message : undefined);
+      if (staging?.uri.startsWith('cache/') && staging.exists) staging.delete();
+      const message = error instanceof Error ? error.message : 'Could not import book.';
+      if (desktop) setImportError(message);
+      else Alert.alert('Could not import book', message);
     } finally {
       importing.current = false;
       setPickingFile(false);
@@ -229,7 +243,7 @@ export default function App() {
     if (opening) return;
     setOpening(true);
     try {
-      await file.preview({ title: bookTitle(file), mimeType: isTextBook(file) ? 'text/plain' : 'application/pdf' });
+      await file.preview({ title: bookTitle(file), mimeType: isEpub(file) ? 'application/epub+zip' : isTextBook(file) ? 'text/plain' : 'application/pdf' });
     } catch {
       Alert.alert('Could not open the original file');
     } finally {
@@ -239,7 +253,22 @@ export default function App() {
 
   const storage = books.reduce((total, file) => total + file.size, 0);
   const isSettings = screen === 'Settings';
-  const renderHeader = (action?: ReactNode) => isSettings ? <View style={s.header}>
+  const greetingHour = new Date().getHours();
+  const renderHeader = (action?: ReactNode) => desktop ? <View style={[s.header, { paddingHorizontal: 20, paddingTop: 20, paddingBottom: 12 }]}>
+    <View style={s.copy}>
+      <Txt kind="mono" tone="muted" size={11}>{isSettings ? 'PREFERENCES' : tab === 'Library' ? 'OFFLINE BOOKSHELF' :
+        tab === 'Activity' ? 'LISTENING STATS & HISTORY' : `GOOD ${greetingHour < 12 ? 'MORNING' : greetingHour < 18 ? 'AFTERNOON' : 'EVENING'}`}</Txt>
+      <Txt kind="serifStrong" size={36}>{isSettings ? 'Settings' : tab === 'Home' ? 'Home & Bookshelf' : tab}</Txt>
+    </View>
+    {action}
+    {!isSettings && tab === 'Library' && <>
+      <View style={{ width: 256 }}><LibrarySearch query={libraryQuery} onQuery={setLibraryQuery} /></View>
+      <Pressable accessibilityRole="button" accessibilityLabel="Notes and highlights" onPress={showHighlights}
+        style={[s.row, { minHeight: 38, paddingHorizontal: 12, borderRadius: 22, backgroundColor: c.card, borderWidth: 1, borderColor: c.border }]}>
+        <Icon name="edit-note" size={17} /><Txt kind="strong" size={13}>Notes</Txt>
+      </Pressable>
+    </>}
+  </View> : isSettings ? <View style={s.header}>
     <IconButton name="arrow-back" label="Back to Home" onPress={() => setScreen('Tab')} />
     <View style={s.copy}>
       <Txt kind="strong" tone="muted" size={10} style={{ letterSpacing: 1.4 }}>PREFERENCES</Txt>
@@ -260,6 +289,36 @@ export default function App() {
     </Pressable>}
     {tab === 'Home' && <IconButton name="settings" label="Settings" onPress={() => setScreen('Settings')} />}
   </View>;
+  const sideNavigation = <View style={{ width: desktopRailWidth, backgroundColor: c.card, borderRightWidth: 1, borderRightColor: c.border }}>
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, gap: 20 }}>
+      <Pressable accessibilityRole="button" accessibilityLabel="Narra Home" style={s.row}
+        onPress={() => { closeImport(); setScreen('Tab'); setTab('Home'); }}>
+        <Image source={require('./assets/narra-icon.png')} style={{ width: 36, height: 36, borderRadius: 7 }} />
+        <Txt kind="serifStrong" size={21}>Narra</Txt>
+      </Pressable>
+      <Pill compact label="Import Book" icon="add" onPress={showImport} />
+      <View accessibilityRole="tablist" style={{ gap: 3 }}>
+        {(['Home', 'Library', 'Activity', 'Voices', 'Settings'] as const).map(item => {
+          const selected = !importOpen && (item === 'Settings' ? isSettings :
+            (item === tab && screen === 'Tab') || (item === 'Library' && (screen === 'Details' || screen === 'Reader')));
+          const label = item === 'Voices' ? 'Voice Studio' : item;
+          return <Pressable key={item} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{ selected }} onPress={() => {
+            if (pickingFile) return;
+            closeImport();
+            if (item === 'Settings') setScreen('Settings');
+            else { setTab(item); setScreen('Tab'); }
+          }} style={({ pressed }) => [s.row, { minHeight: 38, borderRadius: 20, paddingHorizontal: 13,
+            backgroundColor: selected || pressed ? c.raised : 'transparent' }]}>
+            <Icon name={item === 'Settings' ? 'settings' : tabIcons[item]} size={19} color={selected ? c.text : c.muted} />
+            <Txt kind={selected ? 'strong' : 'body'} tone={selected ? 'text' : 'muted'} size={14}>{label}</Txt>
+          </Pressable>;
+        })}
+      </View>
+    </ScrollView>
+    {screen === 'Reader' && !importOpen ? <View style={{ margin: 16, padding: 12, borderRadius: 12, backgroundColor: c.raised }}>
+      <Txt kind="mono" size={11}>Now Listening</Txt>
+    </View> : <LibraryListeningBar books={books} onMenu={setBookMenu} onListen={file => { if (!pickingFile) { closeImport(); readBook(file, { listen: true }); } }} />}
+  </View>;
   const navigation = <View style={[s.dock, s.row, { backgroundColor: c.card, borderTopColor: c.border,
     paddingHorizontal: 10, paddingVertical: 8, gap: 0 }]}>
     {tabs.map(item => item === 'Import' ?
@@ -279,29 +338,37 @@ export default function App() {
   return <SafeAreaProvider><Theme.Provider value={c}>
     <SafeAreaView style={{ flex: 1, backgroundColor: c.bg }}>
       <StatusBar barStyle={isLight ? 'dark-content' : 'light-content'} />
-      {(ready || fontError) && (screen === 'Reader' && book ?
+      {(ready || fontError) && <View style={{ flex: 1, flexDirection: desktop ? 'row' : 'column', minHeight: 0 }}>
+        {desktop && (screen !== 'Reader' || importOpen) && sideNavigation}
+        <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+        {desktop && importOpen ? <DesktopImport busy={pickingFile} error={importError} onPick={() => void pickFile()}
+          onDrop={pdf => void pickFile(pdf)} onClose={closeImport} /> : screen === 'Reader' && book ?
         <Reader key={book.uri} file={book} title={bookTitle(book)} initialPage={readerOptions.page} initialAnnotation={readerOptions.annotation}
           autoPlay={readerOptions.listen} syncTest={readerOptions.syncTest} initialPart={readerOptions.part}
           restartPart={readerOptions.restartPart} initialChapterTitle={readerOptions.chapterTitle}
           preferences={narrationPreferences} onPickVoice={() => setVoicePickerOpen(true)} onBack={() => setScreen('Details')}
-          onNarrationEnd={() => playNextQueued(book)} /> :
+          onNarrationEnd={() => playNextQueued(book)} desktopNavigation={desktop ? sideNavigation : undefined} /> :
         screen === 'Details' && book ? <BookDetails key={book.uri} book={book} opening={opening}
-          onBack={() => setScreen('Tab')} onRead={readBook} onPreview={() => void openOriginal(book)} onRemove={() => removeBook(book)}
+          onBack={() => { if (desktop) setTab('Library'); setScreen('Tab'); }} onRead={readBook} onPreview={() => void openOriginal(book)} onRemove={() => removeBook(book)}
           onExport={() => void shareBookPdf(book).catch(error => Alert.alert('Could not export PDF', error instanceof Error ? error.message : undefined))} /> :
         screen === 'Tab' && tab === 'Voices' ? <>
           <VoicePicker preferences={narrationPreferences} onSelect={voice => updateNarration({ voice })} onTuning={updateNarration} />
-          {navigation}
+          {!desktop && navigation}
         </> : screen === 'Tab' && tab === 'Activity' ? <>
           <ActivityScreen books={books} renderHeader={renderHeader} onListen={(file, page) => readBook(file, { listen: true, page })} />
-          <LibraryListeningBar books={books} onMenu={setBookMenu} onListen={file => readBook(file, { listen: true })} />
-          {navigation}
+          {!desktop && <LibraryListeningBar books={books} onMenu={setBookMenu} onListen={file => readBook(file, { listen: true })} />}
+          {!desktop && navigation}
         </> : <>
         {renderHeader()}
         <ScrollView key={screen === 'Tab' ? tab : screen} keyboardShouldPersistTaps="handled" contentContainerStyle={[s.content,
           screen === 'Tab' && tab === 'Library' && { paddingTop: 4, gap: 16 }, screen === 'Tab' && tab === 'Home' && { gap: 21, paddingTop: 10 }]} style={{ flex: 1 }}>
-          {isSettings ? <>
+          {isSettings ? <View style={desktop ? s.desktopColumns : { gap: 24 }}>
+            <View style={desktop ? [s.copy, { gap: 24 }] : { gap: 24 }}>
             <View style={s.stack}><Section title="Narration" /><Card>
-              <Button secondary icon="record-voice-over" label="Voice Studio" onPress={() => setVoicePickerOpen(true)} />
+              <Button secondary icon="record-voice-over" label="Voice Studio" onPress={() => {
+                if (desktop) { setTab('Voices'); setScreen('Tab'); }
+                else setVoicePickerOpen(true);
+              }} />
               <Txt size={13} tone="muted">{narrationPreferences.voice?.name ?? 'Ava Premium or Evan, when available'}</Txt>
             </Card></View>
             <View style={s.stack}><Section title="Playback Defaults" />
@@ -331,6 +398,8 @@ export default function App() {
                   <View style={s.copy}><Txt kind="strong" size={14}>Trim Long Pauses</Txt>
                     <Txt size={12} tone="muted">Shorten pauses between paragraphs</Txt></View>
                   <Switch accessibilityLabel="Trim long pauses" value={narrationPreferences.trimLongPauses ?? false}
+                    trackColor={desktop ? { false: c.border, true: c.muted } : undefined}
+                    thumbColor={desktop ? c.text : undefined}
                     onValueChange={trimLongPauses => updateNarration({ trimLongPauses })} />
                 </View>
               </View>
@@ -339,6 +408,8 @@ export default function App() {
               <View style={[s.row, s.between]}>
                 <View style={s.copy}><Txt kind="strong">Highlight spoken words</Txt></View>
                 <Switch accessibilityLabel="Highlight spoken words" value={narrationPreferences.highlightWords}
+                  trackColor={desktop ? { false: c.border, true: c.muted } : undefined}
+                  thumbColor={desktop ? c.text : undefined}
                   onValueChange={highlightWords => updateNarration({ highlightWords })} />
               </View>
               <View style={s.stack}>
@@ -381,6 +452,8 @@ export default function App() {
                 </View>
               </View>
             </Card></View>
+            </View>
+            <View style={desktop ? [s.copy, { gap: 24 }] : { gap: 24 }}>
             <View style={s.stack}><Section title="Local Storage" /><Card>
               <Txt kind="strong">{books.length} {books.length === 1 ? 'book' : 'books'}</Txt>
               <Txt kind="mono" size={13} tone="muted">{formatSize(storage)} used by imported content</Txt>
@@ -388,7 +461,7 @@ export default function App() {
             <View style={s.stack}><Section title="Data & Backup" /><Card>
               <Txt tone="muted" size={12}>Keep a copy of your books, reading progress, bookmarks, collections, highlights, notes, and narration settings on your device or in Files.</Txt>
               <View style={s.row}>
-                <View style={{ flex: 1 }}><Button secondary icon="upload-file" label="Import PDF" disabled={backupBusy} onPress={showImport} /></View>
+                <View style={{ flex: 1 }}><Button secondary icon="upload-file" label="Import Book" disabled={backupBusy} onPress={showImport} /></View>
                 <View style={{ flex: 1 }}><Button secondary icon="restore" label="Restore Backup" disabled={backupBusy} onPress={() => void pickBackup()} /></View>
               </View>
               <Button icon="archive" label={backupBusy ? 'Working…' : 'Export Full Backup'} disabled={backupBusy} onPress={() => void makeBackup()} />
@@ -403,10 +476,11 @@ export default function App() {
               <Txt tone="muted" size={11}>Restoring keeps existing books. If a filename is already in use, Narra restores the backup as a separate copy.</Txt>
             </Card></View>
             <View style={s.stack}><Section title="About Narra" /><Card>
-              <Txt kind="strong">Narra for iPhone</Txt>
-              <Txt tone="muted" size={13}>Keep your PDF library on your device.</Txt>
+              <Txt kind="strong">{desktop ? 'Narra Web' : 'Narra for iPhone'}</Txt>
+              <Txt tone="muted" size={13}>Keep your library on your device.</Txt>
             </Card></View>
-          </> : libraryError ? <Card>
+            </View>
+          </View> : libraryError ? <Card>
             <Txt tone="error">Could not load your library.</Txt>
             <Button secondary label="Try Again" onPress={refreshLibrary} />
           </Card> : tab === 'Library' ? <LibraryShelf books={books} storage={storage} query={libraryQuery} filter={libraryFilter} sort={librarySort} layout={libraryLayout}
@@ -417,11 +491,13 @@ export default function App() {
           <BooksContent books={books} storage={storage} showImport={showImport}
             onDetails={showBookDetails} onRead={readBook} onSeeMore={() => setTab('Library')} />}
         </ScrollView>
-        {screen === 'Tab' && tab === 'Library' && !libraryError && <LibraryListeningBar books={books} onMenu={setBookMenu}
+        {!desktop && screen === 'Tab' && tab === 'Library' && !libraryError && <LibraryListeningBar books={books} onMenu={setBookMenu}
           onListen={file => readBook(file, { listen: true })} />}
-        {screen === 'Tab' && navigation}
-      </>)}
-      {importOpen && <Modal visible transparent animationType="fade" onRequestClose={closeImport}>
+        {!desktop && screen === 'Tab' && navigation}
+      </>}
+        </View>
+      </View>}
+      {importOpen && !desktop && <Modal visible transparent animationType="fade" onRequestClose={closeImport}>
         <View style={{ flex: 1, justifyContent: 'flex-end' }}>
           <Pressable accessibilityRole="button" accessibilityLabel="Dismiss import options" onPress={closeImport} disabled={pickingFile}
             style={[StyleSheet.absoluteFill, { backgroundColor: '#0009' }]} />

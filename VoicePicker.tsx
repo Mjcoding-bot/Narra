@@ -1,10 +1,10 @@
 import * as Speech from 'expo-speech';
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, FlatList, Modal, Platform, Pressable, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, FlatList, Modal, Platform, Pressable, ScrollView, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { featuredVoice, isAllowedNarrationVoice, narrationTuning, primaryVoices, resolveNarrationVoice, stopSpeech, voiceQuality, waitForSpeechStop } from './narration';
 import type { NarrationPreferences } from './narrationPreferences';
-import { Button, Card, Icon, IconButton, Section, styles as s, Theme, Txt } from './ui';
+import { Button, Card, Icon, IconButton, Section, styles as s, Theme, Txt, useDesktopLayout } from './ui';
 
 const sample = 'The room grew quiet as the last light faded. She turned the page, and the story began.';
 const voiceSettings = 'iPhone Settings → Accessibility → VoiceOver → Speech';
@@ -19,6 +19,7 @@ export default function VoicePicker({ preferences, onSelect, onTuning, onClose }
   onClose?: () => void;
 }) {
   const c = useContext(Theme);
+  const desktop = useDesktopLayout() && !onClose;
   const [voices, setVoices] = useState<Speech.Voice[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -123,11 +124,84 @@ export default function VoicePicker({ preferences, onSelect, onTuning, onClose }
 
   const search = query.trim().toLowerCase();
   const hasSiri = voices.some(isSiriVoice);
-  const available = browse ? voices.filter(voice => (filter === 'All' || (filter === 'Siri' ? isSiriVoice(voice) : voiceQuality(voice) === 'Premium')) &&
+  const available = (browse || desktop) ? voices.filter(voice => (filter === 'All' || (filter === 'Siri' ? isSiriVoice(voice) : voiceQuality(voice) === 'Premium')) &&
     `${voice.name} ${voice.language} ${voiceQuality(voice)}${isSiriVoice(voice) ? ' Siri' : ''}`.toLowerCase().includes(search)) : [];
   const selectedUnavailable = !loading && !loadError && preferences.voice && !voices.some(voice => voice.identifier === preferences.voice?.identifier);
   const current = resolveNarrationVoice(voices, preferences.voice?.identifier);
   const tuning = narrationTuning(preferences);
+
+  const previewCard = <Card>
+          <Txt tone="muted" size={12}>Currently selected</Txt>
+          <View style={[s.row, s.between]}>
+            <Pressable style={s.copy} accessibilityRole="button" accessibilityLabel="Choose narration voice"
+              disabled={desktop} onPress={() => { cancelPreview(); setBrowse(true); }}>
+              <Txt kind="serifStrong" size={24}>{current?.name ?? (loading ? 'Loading…' : Platform.OS === 'web' ? 'No offline voice available' : 'System Default')}</Txt>
+              {current && <Txt tone="muted" size={12}>{current.language} · {voiceQuality(current)}</Txt>}
+            </Pressable>
+            <Button secondary icon={previewing === (current?.identifier ?? 'system') ? 'stop' : 'play-arrow'}
+              label={previewing === (current?.identifier ?? 'system') ? 'Stop' : 'Preview'}
+              disabled={loading || (Platform.OS === 'web' && !current)} onPress={() => void preview(current ?? { name: 'System Default' })} />
+          </View>
+          {(desktop ? !!current : previewing === (current?.identifier ?? 'system')) && <Txt kind="serif" size={16} style={{ fontStyle: 'italic' }}>{sample}</Txt>}
+        </Card>;
+  const voiceRow = (item: VoiceOption) => {
+          const selected = item.identifier === current?.identifier;
+          const playing = previewing === (item.identifier ?? 'system');
+          return <View key={item.identifier ?? item.name} style={[s.row, { borderBottomWidth: 1, borderBottomColor: c.border, minHeight: 60 }, desktop && { backgroundColor: selected ? c.raised : c.card, borderColor: selected ? c.muted : c.border, borderWidth: 1, paddingHorizontal: 12, borderRadius: 12 }]}>
+            <Pressable accessibilityRole="radio" accessibilityState={{ checked: selected }} onPress={() => {
+              onSelect(item.identifier ? { identifier: item.identifier, name: item.name } : undefined);
+            }} style={[s.row, { flex: 1, minHeight: 48 }]}>
+              <View style={s.copy}>
+                <Txt kind="strong">{item.name}</Txt>
+                {item.language && <Txt size={12} tone="muted">{[item.language, isSiriVoice(item) ? 'Siri' : null,
+                  item.identifier ? voiceQuality(item as Speech.Voice) : null].filter(Boolean).join(' · ')}</Txt>}
+              </View>
+              <Icon name={selected ? 'check-circle' : 'radio-button-unchecked'} size={19} color={selected ? c.text : c.muted} />
+            </Pressable>
+            <IconButton name={playing ? 'stop' : 'play-arrow'} label={playing ? `Stop preview of ${item.name}` : `Preview ${item.name}`} onPress={() => void preview(item)} />
+          </View>;
+        };
+  const narrationControls = <View style={s.stack}>
+          <Section compact title="Narration Preferences" />
+          <View style={{ borderWidth: 1, borderColor: c.border, borderRadius: 14, backgroundColor: c.card }}>
+            {(['rate', 'pitch'] as const).map(key => {
+              const label = key === 'rate' ? 'Speaking rate' : 'Pitch';
+              return <View key={key} style={[s.row, { paddingVertical: 8, paddingHorizontal: 12, borderBottomWidth: 1, borderBottomColor: c.border, gap: 6 }]}>
+                <View style={s.copy}>
+                  <Txt kind="strong" size={14}>{label}</Txt>
+                  <Txt tone="muted" size={11}>{key === 'rate' ? 'Pace of narration' : 'Tone of the voice'}</Txt>
+                </View>
+                <TuningStep direction={-1} label={label} value={tuning[key]} onChange={value => onTuning({ [key]: value })} />
+                <Txt kind="mono" size={12}>{tuning[key].toFixed(2)}{key === 'rate' ? '×' : ''}</Txt>
+                <TuningStep direction={1} label={label} value={tuning[key]} onChange={value => onTuning({ [key]: value })} />
+              </View>;
+            })}
+            <Txt tone="muted" size={12} style={{ padding: 12 }}>{(current?.name ?? 'The system voice') + ' reads at ' + tuning.rate.toFixed(2) + '× speed with ' +
+                (tuning.pitch === 1 ? 'natural pitch' : 'pitch set to ' + tuning.pitch.toFixed(2)) + '.'}</Txt>
+          </View>
+        </View>;
+
+  if (desktop) return <ScrollView style={{ flex: 1 }} contentContainerStyle={[s.content, { paddingTop: 24 }]} keyboardShouldPersistTaps="handled">
+    <View style={s.copy}><Txt kind="mono" size={11} tone="muted">SYSTEM VOICES</Txt>
+      <Txt kind="serifStrong" size={36}>Voice Studio</Txt>
+      <Txt size={14} tone="muted">Choose the voice that brings your books to life.</Txt>
+    </View>
+    <View style={[s.desktopColumns, { alignItems: 'flex-start' }]}>
+      <View style={[s.copy, { flex: 6, gap: 10 }]}>
+        <Section compact title="Voice Library" />
+        {!!voices.length && <TextInput accessibilityLabel="Search voices" placeholder="Search voices" placeholderTextColor={c.muted}
+          value={query} onChangeText={setQuery} autoCorrect={false} style={{ color: c.text, backgroundColor: c.card, minHeight: 42,
+          borderWidth: 1, borderColor: c.border, borderRadius: 10, paddingHorizontal: 12, fontFamily: 'Commissioner' }} />}
+        {loading ? <ActivityIndicator color={c.text} accessibilityLabel="Loading voices" /> : loadError ? <Txt tone="error">{loadError}</Txt> :
+          available.length ? available.map(voiceRow) : <Txt tone="muted">{query.trim() ? 'No matching voices found.' : 'This browser has no compatible offline voices.'}</Txt>}
+      </View>
+      <View style={[s.copy, { flex: 4, gap: 16 }]}>
+        {previewCard}
+        {!!previewError && <Txt tone="error" size={13} accessibilityLiveRegion="polite">{previewError}</Txt>}
+        {narrationControls}
+      </View>
+    </View>
+  </ScrollView>;
 
   const studio = <>
     <View style={s.header}>
@@ -144,21 +218,9 @@ export default function VoicePicker({ preferences, onSelect, onTuning, onClose }
       keyboardShouldPersistTaps="handled" contentContainerStyle={s.content}
       ListHeaderComponent={<View style={s.stack}>
         {!browse ? <>
-        <Card>
-          <Txt tone="muted" size={12}>Currently selected</Txt>
-          <View style={[s.row, s.between]}>
-<View style={s.copy}>
-              <Txt kind="serifStrong" size={24}>{current?.name ?? (loading ? 'Loading…' : Platform.OS === 'web' ? 'No offline voice available' : 'System Default')}</Txt>
-              {current && <Txt tone="muted" size={12}>{current.language} · {voiceQuality(current)}</Txt>}
-            </View>
-            <Button secondary icon={previewing === (current?.identifier ?? 'system') ? 'stop' : 'play-arrow'}
-              label={previewing === (current?.identifier ?? 'system') ? 'Stop' : 'Preview'}
-              disabled={loading || (Platform.OS === 'web' && !current)} onPress={() => void preview(current ?? { name: 'System Default' })} />
-          </View>
-          {previewing === (current?.identifier ?? 'system') && <Txt kind="serif" size={16} style={{ fontStyle: 'italic' }}>{sample}</Txt>}
-        </Card>
+        {previewCard}
+        {Platform.OS !== 'web' && <>
         <Section compact title="Primary Voices" />
-        {Platform.OS === 'web' && <Txt tone="muted" size={12}>Voice Studio can use offline voices made available by your browser.</Txt>}
         {primaryVoices.map(primary => {
           const voice = featuredVoice(voices, primary);
           const label = [primary.name, primary.quality].filter(Boolean).join(' ');
@@ -175,13 +237,13 @@ export default function VoicePicker({ preferences, onSelect, onTuning, onClose }
               {selected && <Icon name="check-circle" size={17} />}
               <IconButton name={previewing === voice.identifier ? 'stop' : 'play-arrow'}
                 label={(previewing === voice.identifier ? 'Stop preview of ' : 'Preview ') + label} onPress={() => void preview(voice)} />
-            </> : !loading && (Platform.OS === 'web' ? <Txt tone="muted" size={12}>Unavailable in browser</Txt> :
-              <Button secondary icon="file-download" label="Download" onPress={() =>
+            </> : !loading && <Button secondary icon="file-download" label="Download" onPress={() =>
                 Alert.alert('Download ' + primary.name, 'Open ' + voiceSettings + ' → English (' +
-                  primary.region + '). Choose ' + label + ' and tap the download icon. Narra updates the list when you return.') } />)}
+                  primary.region + '). Choose ' + label + ' and tap the download icon. Narra updates the list when you return.') } />}
           </View>;
         })}
         <Button secondary label="Browse Voice Library" icon="chevron-right" onPress={() => { cancelPreview(); setBrowse(true); }} />
+        </>}
         </> : <>
         {Platform.OS === 'ios' && <Txt tone="muted" size={12}>
           To download voices, open {voiceSettings}. Downloaded VoiceOver voices may not be available to other apps; Narra shows only voices iOS exposes to app speech.
@@ -206,42 +268,8 @@ export default function VoicePicker({ preferences, onSelect, onTuning, onClose }
         ListEmptyComponent={browse && !loading && !loadError ? filter === 'Siri' && !hasSiri ? <View style={[s.stack, { paddingVertical: 14 }]}>
           <Txt tone="muted">Siri Voice 1 in VoiceOver settings isn’t exposed to regular app speech on iPhone, so Narra can’t use it. Choose Jamie or another available English voice.</Txt>
         </View> : <Txt tone="muted" style={{ paddingVertical: 14 }}>No matching voices found.</Txt> : undefined}
-        renderItem={({ item }) => {
-          const selected = item.identifier === current?.identifier;
-          const playing = previewing === (item.identifier ?? 'system');
-          return <View style={[s.row, { borderBottomWidth: 1, borderBottomColor: c.border, minHeight: 60 }]}>
-            <Pressable accessibilityRole="radio" accessibilityState={{ checked: selected }} onPress={() => {
-              onSelect(item.identifier ? { identifier: item.identifier, name: item.name } : undefined);
-            }} style={[s.row, { flex: 1, minHeight: 48 }]}>
-              <View style={s.copy}>
-                <Txt kind="strong">{item.name}</Txt>
-                {item.language && <Txt size={12} tone="muted">{[item.language, isSiriVoice(item) ? 'Siri' : null,
-                  item.identifier ? voiceQuality(item as Speech.Voice) : null].filter(Boolean).join(' · ')}</Txt>}
-              </View>
-              <Icon name={selected ? 'check-circle' : 'radio-button-unchecked'} size={19} color={selected ? c.text : c.muted} />
-            </Pressable>
-            <IconButton name={playing ? 'stop' : 'play-arrow'} label={playing ? `Stop preview of ${item.name}` : `Preview ${item.name}`} onPress={() => void preview(item)} />
-          </View>;
-        }}
-        ListFooterComponent={!browse ? <View style={s.stack}>
-          <Section compact title="Narration Preferences" />
-          <View style={{ borderWidth: 1, borderColor: c.border, borderRadius: 14, backgroundColor: c.card }}>
-            {(['rate', 'pitch'] as const).map(key => {
-              const label = key === 'rate' ? 'Speaking rate' : 'Pitch';
-              return <View key={key} style={[s.row, { paddingVertical: 8, paddingHorizontal: 12, borderBottomWidth: 1, borderBottomColor: c.border, gap: 6 }]}>
-                <View style={s.copy}>
-                  <Txt kind="strong" size={14}>{label}</Txt>
-                  <Txt tone="muted" size={11}>{key === 'rate' ? 'Pace of narration' : 'Tone of the voice'}</Txt>
-                </View>
-                <TuningStep direction={-1} label={label} value={tuning[key]} onChange={value => onTuning({ [key]: value })} />
-                <Txt kind="mono" size={12}>{tuning[key].toFixed(2)}{key === 'rate' ? '×' : ''}</Txt>
-                <TuningStep direction={1} label={label} value={tuning[key]} onChange={value => onTuning({ [key]: value })} />
-              </View>;
-            })}
-            <Txt tone="muted" size={12} style={{ padding: 12 }}>{(current?.name ?? 'The system voice') + ' reads at ' + tuning.rate.toFixed(2) + '× speed with ' +
-                (tuning.pitch === 1 ? 'natural pitch' : 'pitch set to ' + tuning.pitch.toFixed(2)) + '.'}</Txt>
-          </View>
-        </View> : undefined} />
+        renderItem={({ item }) => voiceRow(item)}
+        ListFooterComponent={!browse ? narrationControls : undefined} />
   </>;
 
   return onClose ? <Modal visible presentationStyle="pageSheet" animationType="slide" onRequestClose={browse ? () => setBrowse(false) : dismiss}>

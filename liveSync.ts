@@ -8,6 +8,7 @@ export type LiveRecognition = {
 
 export async function createLiveSync(_path: string) {
   return {
+    duration: async (): Promise<number | undefined> => undefined,
     recognize: async (_time: number, _options?: { duration?: number; lookBehind?: number }): Promise<LiveRecognition> =>
       ({ cues: [], processingSeconds: 0, windowStart: 0, windowEnd: 0 }),
     close() {},

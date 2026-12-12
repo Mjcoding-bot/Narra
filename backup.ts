@@ -184,7 +184,7 @@ function safeArchivePath(path: string) {
     let name: string;
     try { name = decodeURIComponent(match[2]); } catch { throw new Error('Backup contains an invalid file path.'); }
     if (!validName(name) || encodedName(name) !== match[2]) throw new Error('Backup contains an unsafe file path.');
-    if ((match[1] === 'books' || match[1] === 'data/book-info' || match[1] === 'data/reading-progress') && !/\.(pdf|txt)$/i.test(name)) throw new Error('Backup contains an unsupported book file.');
+    if ((match[1] === 'books' || match[1] === 'data/book-info' || match[1] === 'data/reading-progress') && !/\.(pdf|txt|epub)$/i.test(name)) throw new Error('Backup contains an unsupported book file.');
     if (match[1] === 'data/annotations' && !name.toLowerCase().endsWith('.json')) throw new Error('Backup contains an invalid data file.');
     return path;
   }

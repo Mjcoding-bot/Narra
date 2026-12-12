@@ -18,11 +18,18 @@ export function preciseParagraphSegments(index: LivePdfIndex, cues: Cue[], inclu
   return alignLiveCuesToParagraphs(index, cues).flatMap(segment => {
     if (segment.confidence < 0.8 || segment.anchorCount < 3) return [];
     // A subtitle can span several words. Use its real start only if it starts with the paragraph.
-    const exactStart = segment.firstWordInParagraph === 0 && !!segment.firstPdfWord && cues.some(cue => Math.abs(cue.start - segment.start) < 0.025 &&
+    const verifiedStart = !!segment.firstPdfWord && cues.some(cue => Math.abs(cue.start - segment.start) < 0.025 &&
       textWords(cue.text)[0]?.word === segment.firstPdfWord);
-    return exactStart || includeContinuations ? [{ ...segment, estimatedEnd: undefined,
-      firstWordInParagraph: exactStart ? 0 : undefined }] : [];
+    const nearOpening = verifiedStart && (segment.firstWordInParagraph === 0 ||
+      (segment.firstWordInParagraph ?? Infinity) <= 2 && segment.confidence >= 0.86);
+    return nearOpening || includeContinuations ? [{ ...segment, estimatedEnd: undefined,
+      firstWordInParagraph: nearOpening ? segment.firstWordInParagraph : undefined }] : [];
   });
+}
+
+export function hasVerifiedParagraphOpening(segment: LiveAlignmentSegment) {
+  return segment.firstWordInParagraph === 0 ||
+    ((segment.firstWordInParagraph ?? Infinity) <= 2 && segment.confidence >= 0.86 && segment.anchorCount >= 3);
 }
 
 export function findPreciseParagraphTarget(candidates: ChapterAudioTarget[], page: number, start: number) {

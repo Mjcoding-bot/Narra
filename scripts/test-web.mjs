@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
+import { strToU8, zipSync } from 'fflate';
 
 const types = { js: 'text/javascript', html: 'text/html', webmanifest: 'application/manifest+json' };
 const server = createServer(async (request, response) => {
@@ -27,7 +28,7 @@ try {
   await page.reload();
   await page.getByText('Your bookshelf is waiting').waitFor();
   const chooser = page.waitForEvent('filechooser');
-  await page.getByText('Import First PDF').click();
+  await page.getByText('Import First Book').click();
   await page.getByText('Upload a file').click();
   const content = 'BT /F1 20 Tf 20 100 Td (Narra offline sample) Tj ET';
   const objects = [
@@ -89,7 +90,23 @@ try {
   }));
   assert.equal(notes.filter(note => note.note === 'Saved while offline').length, 2);
   assert.equal(await page.evaluate(() => navigator.onLine), false);
-  console.log('Chrome passed offline launch, PDF import, extraction, rendering, search, library persistence, and ZIP export and restore.');
+  const epub = zipSync({
+    mimetype: strToU8('application/epub+zip'),
+    'META-INF/container.xml': strToU8('<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>'),
+    'OPS/book.opf': strToU8('<package><manifest><item id="b" href="b.xhtml"/><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>'),
+    'OPS/a.xhtml': strToU8('<html><body><p>First EPUB passage.</p></body></html>'),
+    'OPS/b.xhtml': strToU8('<html><body><p>Second EPUB passage.</p></body></html>'),
+  });
+  await page.locator('dialog').getByRole('button', { name: 'OK' }).click();
+  await page.getByRole('button', { name: 'Back to Home' }).click();
+  const epubChooser = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: 'Import options' }).first().click();
+  await page.getByText('Upload a file').click();
+  await (await epubChooser).setFiles({ name: 'Offline EPUB.epub', mimeType: 'application/epub+zip', buffer: Buffer.from(epub) });
+  await page.getByText('Second EPUB passage.').waitFor();
+  const order = await page.locator('body').innerText();
+  assert.ok(order.indexOf('First EPUB passage.') < order.indexOf('Second EPUB passage.'));
+  console.log('Chrome passed offline PDF and EPUB import, EPUB spine order, PDF rendering, search, library persistence, and ZIP export and restore.');
 } finally {
   await browser?.close();
   server.close();

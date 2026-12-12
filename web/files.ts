@@ -158,7 +158,7 @@ export async function getDocumentAsync(options?: { type?: string | string[]; mul
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = Array.isArray(options?.type)
-      ? options.type.join(',') + (options.type.includes('audio/*') ? ',.mp3,.m4a,.m4b,.wav' : ',.zip')
+      ? options.type.join(',') + (options.type.includes('audio/*') ? ',.mp3,.m4a,.m4b,.wav' : options.type.includes('application/zip') ? ',.zip' : '')
       : options?.type === '*/*' ? '' : options?.type ?? '';
     input.multiple = options?.multiple === true;
     input.onchange = () => resolve(Array.from(input.files ?? []));

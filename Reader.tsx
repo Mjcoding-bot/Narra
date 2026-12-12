@@ -1,15 +1,15 @@
 import * as Speech from 'expo-speech';
 import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import type { File } from 'expo-file-system';
-import { useContext, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
-import { ActivityIndicator, Alert, AppState, BackHandler, FlatList, Modal, Platform, Pressable, ScrollView, StatusBar, Text, TextInput, View, type ViewStyle } from 'react-native';
+import { useContext, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from 'react';
+import { ActivityIndicator, Alert, AppState, BackHandler, FlatList, Modal, Platform, Pressable, ScrollView, StatusBar, Text, TextInput, View, type GestureResponderEvent, type ViewStyle } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import PdfWebView, { type PdfCommands, type PdfMessage } from './pdf-proof/PdfWebView';
 import { narrationSegment, narrationTuning, resolveNarrationVoice, stopSpeech, waitForSpeechStop } from './narration';
 import { sleepTimerOptions, type NarrationPreferences, type SleepMinutes } from './narrationPreferences';
 import { loadBookInfo, saveBookInfo, type BookInfo } from './bookInfo';
 import { isFinished, loadReadingProgress, saveReadingProgress, type ReadingProgress } from './readingProgress';
-import { Button, Icon, IconButton, styles as s, Theme, Txt } from './ui';
+import { Button, Icon, IconButton, desktopRailWidth, styles as s, Theme, Txt, useDesktopLayout } from './ui';
 import AudiobookPlayer from './AudiobookPlayer';
 import SpokenText from './SpokenText';
 import PassageSelection from './PassageSelection';
@@ -19,7 +19,8 @@ import { createListeningTracker } from './listeningActivity';
 import { isTextBook, readTextPages } from './library';
 import { audiobookCues, audiobookFiles, audiobookSync, audiobookTranscript, paragraphSyncFiles, cueAt, textWords, type Cue, type PartMatch } from './importedAudiobook';
 import { openAudiobookSource } from './audiobookSource';
-import { alignLiveCuesWithAnchor, createLivePdfIndex, createParagraphMatcher, findChapterAudioTarget, findPreciseParagraphTarget, indexParagraphTimestamps, liveSegmentAtTime, mergeLiveSegments, paragraphMatchesAtPage, preciseParagraphSegments, resolveLiveParagraphMatch, type ChapterAudioTarget, type LiveAlignmentSegment, type LivePdfIndex, type LiveSwitchPending, type LiveSyncAnchor, type ParagraphMatch, type SyncTextPage } from './audiobookAlignment';
+import { matchParagraphTranscript, type ParagraphLookupMatch } from './paragraphLookup';
+import { alignLiveCuesWithAnchor, createLivePdfIndex, createParagraphMatcher, findChapterAudioTarget, findPreciseParagraphTarget, hasVerifiedParagraphOpening, indexParagraphTimestamps, liveSegmentAtTime, mergeLiveSegments, paragraphMatchesAtPage, preciseParagraphSegments, resolveLiveParagraphMatch, type ChapterAudioTarget, type LiveAlignmentSegment, type LivePdfIndex, type LiveSwitchPending, type LiveSyncAnchor, type ParagraphMatch, type SyncTextPage } from './audiobookAlignment';
 import { createLiveSync } from './liveSync';
 type Page = { index: number; text: string; heading?: string; pageCount: number };
 function detectedPartSegment(source: Page, detected: PartMatch): LiveAlignmentSegment | undefined {
@@ -35,9 +36,10 @@ function detectedPartSegment(source: Page, detected: PartMatch): LiveAlignmentSe
 }
 type PageRequest = { promise: Promise<Page>; resolve: (page: Page) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
 type Playback = 'idle' | 'playing' | 'paused';
-export default function Reader({ file, title, initialPage, initialAnnotation, initialPart, restartPart, initialChapterTitle, autoPlay, syncTest, preferences, onPickVoice, onBack, onNarrationEnd }: {
+export default function Reader({ file, title, initialPage, initialAnnotation, initialPart, restartPart, initialChapterTitle, autoPlay, syncTest, preferences, onPickVoice, onBack, onNarrationEnd, desktopNavigation }: {
   file: File; title: string; initialPage?: number; autoPlay?: boolean; preferences: NarrationPreferences; onPickVoice: () => void; onBack: () => void;
   onNarrationEnd?: () => void;
+  desktopNavigation?: ReactNode;
   syncTest?: boolean;
   initialAnnotation?: Annotation;
   initialPart?: string;
@@ -45,6 +47,7 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
   initialChapterTitle?: string;
 }) {
   const c = useContext(Theme);
+  const desktop = useDesktopLayout();
   const [page, setPage] = useState<Page | null>(null);
   const pageRef = useRef<Page | null>(null);
   const [loading, setLoading] = useState(true);
@@ -72,6 +75,7 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
   const scrubOrigin = useRef<{ local: number; page: number } | null>(null);
   const [scrubFraction, setScrubFraction] = useState<number | null>(null);
   const paragraphY = useRef(new Map<string, number>());
+  const paragraphTap = useRef<{ page: Page; start: number; time: number } | null>(null);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [annotationView, setAnnotationView] = useState<'list' | 'select' | 'edit'>();
   const [draft, setDraft] = useState<{ item: Annotation; existing?: boolean; addNote?: boolean }>();
@@ -342,13 +346,14 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
       startup.current = setTimeout(() => receive({ type: 'error', message: 'The PDF took too long to open. Reopen it to try again.' }), 45_000);
     }
     if (plainText) {
-      try {
-        textPages.current = readTextPages(file);
+      void readTextPages(file).then(pages => {
+        if (!mounted.current) return;
+        textPages.current = pages;
         setContents([]);
         receive({ type: 'document', pages: textPages.current.length, title, worker: false });
-      } catch (err) {
-        receive({ type: 'error', message: err instanceof Error ? err.message : 'Could not open this text.' });
-      }
+      }).catch(err => {
+        if (mounted.current) receive({ type: 'error', message: err instanceof Error ? err.message : 'Could not open this text.' });
+      });
     } else if (!pageCount.current && !failure.current) armStartup();
     const subscription = AppState.addEventListener('change', state => {
       if (state !== 'active') {
@@ -448,7 +453,7 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
           const json = JSON.stringify(data);
           let hash = 2166136261;
           for (let at = 0; at < json.length; at++) hash = Math.imul(hash ^ json.charCodeAt(at), 16777619);
-          const revision = `${pdfRevision}:${json.length}:${hash}`;
+          const revision = `2:${pdfRevision}:${json.length}:${hash}`;
           const cached = store.read<{ revision: string; segments: LiveAlignmentSegment[] }>('paragraph-map-v1.json');
           if (cached?.revision === revision) return cached.segments;
           const segments = indexParagraphTimestamps(found, livePdfIndex.current!, data.cues, data.transcript);
@@ -881,6 +886,41 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
   const paragraphHighlightActive = playback !== 'idle' && (audio ? Boolean(match || liveMatch) : narrationEnabled) &&
     activeParagraph >= 0 && !!page && (!audio || liveMatch?.page === page.index);
   const chapterIndex = contents?.findLastIndex(entry => entry.page <= (page?.index ?? -1) + 1) ?? -1;
+  const contentsAudioParts = useMemo(() => {
+    const chapters = new Map<number, number[]>();
+    if (!showContents || !contents?.length || !tracks.length) return chapters;
+    const coverage = new Map<number, Set<number>>();
+    function add(page: number, part: number) {
+      const parts = coverage.get(page) ?? new Set<number>();
+      parts.add(part + 1);
+      coverage.set(page, parts);
+    }
+    let cueOffset = 0;
+    trackCues.forEach((cues, part) => {
+      cues.forEach((_, index) => {
+        const match = alignment.get(cueOffset + index);
+        if (match) add(match.page + 1, part);
+      });
+      cueOffset += cues.length;
+      for (const segment of [...(savedParagraphs.current[part] ?? []), ...(liveParagraphs.current[part] ?? [])]) {
+        if (segment.confidence >= 0.8) add(segment.match.page + 1, part);
+      }
+      const detected = !syncTest && attachment.parts[part]?.match;
+      if (detected && detected.confidence >= 0.8) add(detected.page + 1, part);
+    });
+    const starts = [...new Set(contents.map(entry => entry.page))].sort((a, b) => a - b);
+    const matchedPages = [...coverage].sort(([a], [b]) => a - b);
+    let cursor = 0;
+    for (const [index, start] of starts.entries()) {
+      const parts = new Set<number>();
+      while (cursor < matchedPages.length && matchedPages[cursor][0] < (starts[index + 1] ?? Infinity)) {
+        const [page, coveredBy] = matchedPages[cursor++];
+        if (page >= start) coveredBy.forEach(part => parts.add(part));
+      }
+      if (parts.size) chapters.set(start, [...parts].sort((a, b) => a - b));
+    }
+    return chapters;
+  }, [showContents, contents, tracks, trackCues, alignment, liveGeneration, liveTimelineVersion, syncTest, attachment.parts]);
   const chapter = chapterIndex >= 0 ? contents?.[chapterIndex] : undefined;
   const previousChapter = chapterIndex > 0 ? contents?.[chapterIndex - 1] : undefined;
   const nextChapter = contents?.[chapterIndex + 1];
@@ -990,8 +1030,13 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
       const wordEnd = Math.min(end, spokenOffset - start + wordLength);
       const segment = <SpokenText text={text.slice(from, end)} start={wordFrom - from} length={speaking ? wordEnd - wordFrom : 0} />;
       return <Text key={from} style={mark ? { backgroundColor: highlightColors[mark.item.color] } : undefined}
-        onPress={mark ? () => { if (active.current || audioStatus.playing) pause(); setDraft({ item: mark.item, existing: true }); setAnnotationView('edit'); }
-          : audio && page ? () => void jumpToParagraph(page, { text, start }) : undefined}>{segment}</Text>;
+        onPress={mark ? event => {
+          event.stopPropagation();
+          paragraphTap.current = null;
+          if (active.current || audioStatus.playing) pause();
+          setDraft({ item: mark.item, existing: true });
+          setAnnotationView('edit');
+        } : undefined}>{segment}</Text>;
     });
   }
 
@@ -1157,6 +1202,44 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
     await seekToPassage(page, [paragraph.start], true);
   }
 
+  function pressParagraph(event: GestureResponderEvent, page: Page, paragraph: { text: string; start: number }) {
+    if (Platform.OS === 'web' && event.type !== 'keyup') {
+      const pointer = (event.nativeEvent as unknown as PointerEvent).pointerType;
+      if (pointer ? pointer !== 'touch' : !window.matchMedia('(pointer: coarse)').matches) return;
+    }
+    const previous = paragraphTap.current;
+    const time = Date.now();
+    // React Native Web delivers keyboard activation as a keyup event.
+    if ((Platform.OS === 'web' && event.type === 'keyup') ||
+      (previous?.page === page && previous.start === paragraph.start && time - previous.time <= 400)) {
+      paragraphTap.current = null;
+      void jumpToParagraph(page, paragraph);
+      return;
+    }
+    paragraphTap.current = { page, start: paragraph.start, time };
+  }
+
+  const playWebParagraph = useRef<(id: string) => boolean>(() => false);
+  playWebParagraph.current = id => {
+    if (!page || !audio || !id.startsWith(`narra-audio-paragraph-${page.index}-`)) return false;
+    const paragraph = paragraphs.find(item => id === `narra-audio-paragraph-${page.index}-${item.start}`);
+    if (!paragraph) return false;
+    void jumpToParagraph(page, paragraph);
+    return true;
+  };
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    function doubleClick(event: MouseEvent) {
+      if (!(event.target instanceof Element)) return;
+      const paragraph = event.target.closest('[id^="narra-audio-paragraph-"]');
+      if (!paragraph || !playWebParagraph.current(paragraph.id)) return;
+      event.preventDefault();
+      window.getSelection()?.removeAllRanges();
+    }
+    document.addEventListener('dblclick', doubleClick);
+    return () => document.removeEventListener('dblclick', doubleClick);
+  }, []);
+
   async function seekToPassage(next: Page, opening: number[], play: boolean) {
     if (!audio) { chapterSeeking.current = false; return; }
     const fail = (message: string) => {
@@ -1178,7 +1261,8 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
         if (openingSegment && !play) candidates.push({ ...openingSegment, part: track });
         const cached = [...(savedParagraphs.current[track] ?? []), ...(liveParagraphs.current[track] ?? [])];
         for (const segment of cached) {
-          if (segment.firstWordInParagraph === 0 && segment.match.page === next.index && opening.includes(segment.match.start)) {
+          if ((play ? hasVerifiedParagraphOpening(segment) : segment.firstWordInParagraph === 0) &&
+            segment.match.page === next.index && opening.includes(segment.match.start)) {
             candidates.push({ ...segment, part: track });
           }
         }
@@ -1201,26 +1285,25 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
       }
       let target = play ? findPreciseParagraphTarget(candidates, next.index, opening[0]) :
         findChapterAudioTarget(candidates, next.index, opening);
-      const hasCandidate = candidates.some(candidate => candidate.match.page === next.index && opening.includes(candidate.match.start));
-      // A paragraph near the current position can be matched without preparing the audiobook.
-      if (play && !target && !hasCandidate && liveSession.current && livePdfIndex.current && !liveInFlight.current) {
-        const session = liveSession.current;
-        const pdf = livePdfIndex.current;
-        try {
-          const heard = await session.recognize(audioPlayer.currentTime, { duration: 16, lookBehind: 5 });
-          if (!mounted.current || session !== liveSession.current) {
-            chapterSeeking.current = false;
-            return;
-          }
-          const segments = cacheLiveParagraphs(heard);
-          if (pdf === livePdfIndex.current) {
-            target = findPreciseParagraphTarget(segments.filter(segment => segment.firstWordInParagraph === 0)
-              .map(segment => ({ ...segment, part })), next.index, opening[0]);
-          }
-        } catch { /* A missing recognition model leaves saved timestamp matching available. */ }
+      let outsideAudioCoverage = false;
+      if (play && !target) {
+        const competing = candidates.filter(candidate => candidate.match.page === next.index && candidate.match.start === opening[0]);
+        if (competing.length) {
+          console.info('[Narra paragraph lookup] Conflicting saved timestamps', JSON.stringify({ page: next.index + 1, offset: opening[0],
+            candidates: competing.map(({ part, start }) => ({ part: part + 1, seconds: start })) }));
+        } else {
+          const result = await lookupUnindexedParagraph(next, opening[0]);
+          outsideAudioCoverage = result === 'coverage-gap';
+          if (result !== 'coverage-gap') target = result;
+        }
+        if (!mounted.current || currentAudioPlayer.current !== audioPlayer) {
+          chapterSeeking.current = false;
+          return;
+        }
       }
       if (!target) {
-        fail(play ? 'No reliable timestamp for this paragraph. Play nearby audio or attach a timed transcript for its part.' :
+        fail(play ? outsideAudioCoverage ? 'This page falls between the uploaded audio parts. Add the part that contains this passage.' :
+          'This paragraph has no confirmed timestamp yet. The Contents icon only marks matched passages in the section.' :
           'Chapter opened. No reliable audiobook timestamp was found, so playback is paused.');
         return;
       }
@@ -1266,6 +1349,185 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
     } catch {
       fail('Could not seek to that audiobook position.');
     }
+  }
+
+  async function lookupUnindexedParagraph(page: Page, offset: number): Promise<ChapterAudioTarget | 'coverage-gap' | undefined> {
+    const key = `paragraph-seek-${page.index}-${offset}.json`;
+    const stores = tracks.map(track => paragraphSyncFiles(file, track));
+    const found: (ParagraphLookupMatch & { part: number })[] = [];
+    const reasons: { part: number; source: string; reason: string }[] = [];
+    const hints: { index: number; time: number; count: number }[] = [];
+    const sampled: { part: number; seconds: number; pdfPages: number[] }[] = [];
+    const outsideCoverage = new Set<number>();
+    function search(index: number, source: string, cues: Cue[]) {
+      const result = matchParagraphTranscript(page.index, page.text, offset, cues);
+      for (const match of result.matches) found.push({ ...match, part: index });
+      for (const hint of result.hints) hints.push({ ...hint, index });
+      if (result.reason) reasons.push({ part: index + 1, source, reason: result.reason });
+    }
+    function pick() {
+      const ranked = found.slice().sort((a, b) => b.confidence - a.confidence || a.start - b.start);
+      const best = ranked[0];
+      if (!best || ranked.some(other => (other.part !== best.part || Math.abs(other.start - best.start) > 2) &&
+        best.confidence - other.confidence < 0.09)) return;
+      return best;
+    }
+    for (const [index, store] of stores.entries()) {
+      const cached = store.read<ParagraphLookupMatch & { revision: string; audio: string }>(key);
+      if (cached?.revision === pdfRevision && cached.audio === tracks[index].name) found.push({ ...cached, part: index });
+    }
+    if (found.length) return pick();
+    for (const [index, store] of stores.entries()) {
+      search(index, 'saved transcript', trackData[index].transcript);
+      search(index, 'saved alignment', trackData[index].cues.filter(cue => cue.pdfPage !== undefined));
+      for (const name of store.live()) {
+        const window = store.read<{ cues?: Cue[] }>(name);
+        if (window?.cues?.length) search(index, 'cached audio recognition', window.cues);
+      }
+    }
+    if (!found.length) {
+      setNotice('Matching this paragraph to the audiobook…');
+      // These locations only select windows to recognize. Seeks always use a timestamp from a matched cue.
+      const probes = tracks.flatMap((track, index) => {
+        const segments = [...(savedParagraphs.current[index] ?? []), ...(liveParagraphs.current[index] ?? [])];
+        const nearby = segments.filter(segment => Math.abs(segment.match.page - page.index) <= 1)
+          .sort((a, b) => Math.abs(a.match.page - page.index) - Math.abs(b.match.page - page.index) ||
+            Math.abs(a.match.start - offset) - Math.abs(b.match.start - offset))[0];
+        const detected = attachment.parts[index]?.match;
+        const hint = nearby?.start ?? (detected && Math.abs(detected.page - page.index) <= 1 ? detected.audioStart : undefined);
+        const windows = index === part ? [audioPlayer.currentTime, hint] : [hint];
+        return windows.flatMap(time => time === undefined ? [] :
+          [{ index, uri: track.uri, time, onMatchedPage: time === hint && (nearby?.match.page ?? detected?.page) === page.index }]);
+      }).filter((probe, i, all) => all.findIndex(other => other.index === probe.index && Math.abs(other.time - probe.time) < 8) === i);
+      probes.sort((a, b) => Number(b.index === part) - Number(a.index === part));
+      const orderedProbes = [
+        ...probes.filter(probe => probe.onMatchedPage),
+        ...hints.sort((a, b) => b.count - a.count).map(hint => ({ ...hint, uri: tracks[hint.index].uri })),
+        ...probes,
+      ].filter((probe, i, all) => all.findIndex(other => other.index === probe.index && Math.abs(other.time - probe.time) < 8) === i);
+      for (const probe of orderedProbes.slice(0, 4)) {
+        if (!mounted.current || currentAudioPlayer.current !== audioPlayer) return;
+        let session: Awaited<ReturnType<typeof createLiveSync>> | undefined;
+        try {
+          session = await createLiveSync(probe.uri);
+          const recognized: Cue[] = [];
+          for (const [time, lookBehind] of [[probe.time, 3], [probe.time + 13, 3], [probe.time, 12]]) {
+            const recognition = await session.recognize(time, { duration: 16, lookBehind });
+            if (!mounted.current || currentAudioPlayer.current !== audioPlayer) return;
+            search(probe.index, 'nearby audio', recognition.cues);
+            if (found.some(match => match.part === probe.index)) break;
+            for (const cue of recognition.cues) {
+              if (!recognized.some(other => Math.abs(other.start - cue.start) < 0.5 &&
+                textWords(other.text)[0]?.word === textWords(cue.text)[0]?.word)) recognized.push(cue);
+            }
+            search(probe.index, 'joined nearby audio windows', recognized);
+            if (found.some(match => match.part === probe.index)) break;
+          }
+        } catch (error) {
+          reasons.push({ part: probe.index + 1, source: 'nearby audio', reason: error instanceof Error ? error.message : String(error) });
+        } finally { session?.close(); }
+      }
+    }
+    if (!found.length && livePdfIndex.current) {
+      const pdf = livePdfIndex.current;
+      const starts = attachment.parts.flatMap((entry, index) => entry.match && entry.match.confidence >= 0.8 ?
+        [{ index, page: entry.match.page, audioStart: entry.match.audioStart ?? 0 }] : []).sort((a, b) => a.page - b.page);
+      const opening = starts.findLast(entry => entry.page <= page.index);
+      const searchParts = [...new Set([...(opening ? [opening.index] : []), ...tracks.map((_, index) => index)])];
+      for (const index of searchParts) {
+        if (found.length || !mounted.current || currentAudioPlayer.current !== audioPlayer) break;
+        const detected = starts.find(entry => entry.index === index);
+        if (detected && detected.page > page.index + 1 && detected.audioStart < 45) {
+          outsideCoverage.add(index);
+          continue;
+        }
+        let session: Awaited<ReturnType<typeof createLiveSync>> | undefined;
+        try {
+          session = await createLiveSync(tracks[index].uri);
+          const duration = await session.duration();
+          if (duration) {
+            let totalWords = 0;
+            const wordPositions = livePages.current.map(source => {
+              const start = totalWords;
+              totalWords += textWords(source.text).length;
+              return start;
+            });
+            const coordinate = (page: number, start: number) => (wordPositions[page] ?? totalWords) +
+              textWords(livePages.current[page]?.text.slice(0, start) ?? '').length;
+            const destination = coordinate(page.index, offset);
+            let low = { time: detected?.audioStart ?? 0, pdf: coordinate(detected?.page ?? 0, 0) };
+            let high = { time: duration, pdf: totalWords };
+            for (const segment of [...(savedParagraphs.current[index] ?? []), ...(liveParagraphs.current[index] ?? [])]) {
+              const pdf = coordinate(segment.match.page, segment.match.start);
+              if (pdf < destination && segment.start >= low.time && segment.start < high.time) low = { time: segment.start, pdf };
+              if (pdf > destination && segment.start > low.time && segment.start <= high.time) high = { time: segment.start, pdf };
+            }
+            const checked: number[] = [];
+            for (let attempt = 0; attempt < 9 && !found.length && high.time > low.time; attempt++) {
+              if (!mounted.current || currentAudioPlayer.current !== audioPlayer) return;
+              const guess = low.time + (high.time - low.time) *
+                Math.max(0, Math.min(1, (destination - low.pdf) / Math.max(1, high.pdf - low.pdf)));
+              const center = (attempt === 0 ? [duration - 18] : attempt === 1 && !detected ? [18] :
+                [guess, (low.time + high.time) / 2, guess - 12, guess + 12,
+                guess + 30, guess - 30, low.time, high.time, guess + 60, guess - 60]
+                )
+                .map(time => Math.max(0, Math.min(duration - 1, time)))
+                .find(time => !checked.some(previous => Math.abs(previous - Math.max(0, Math.floor(time - 18))) < 6));
+              if (center === undefined) break;
+              checked.push(Math.max(0, Math.floor(center - 18)));
+              const heard = await session.recognize(center, { duration: 36, lookBehind: 18 });
+              search(index, 'section audio search', heard.cues);
+              const anchors = alignLiveCuesWithAnchor(pdf, heard.cues).segments.filter(segment =>
+                segment.confidence >= 0.8 && segment.anchorCount >= 3);
+              sampled.push({ part: index + 1, seconds: heard.windowStart,
+                pdfPages: [...new Set(anchors.map(segment => segment.match.page + 1))] });
+              if (heard.cues.length) {
+                void stores[index].write(`paragraph-live-${Math.round(heard.windowStart * 1000)}.json`,
+                  { revision: pdfRevision, cues: heard.cues, segments: preciseParagraphSegments(pdf, heard.cues, true) }).catch(() => {});
+              }
+              if (found.length) break;
+              if (attempt === 0 && anchors.length && anchors.every(anchor => anchor.match.page < page.index - 1)) {
+                outsideCoverage.add(index);
+                reasons.push({ part: index + 1, source: 'end of audio', reason: 'verified passages end before the requested page' });
+                break;
+              }
+              if (attempt === 1 && !detected && anchors.length && anchors.every(anchor => anchor.match.page > page.index + 1)) {
+                outsideCoverage.add(index);
+                reasons.push({ part: index + 1, source: 'start of audio', reason: 'verified passages begin after the requested page' });
+                break;
+              }
+              for (const anchor of anchors) {
+                if (anchor.start <= low.time || anchor.start >= high.time) continue;
+                const position = coordinate(anchor.match.page, anchor.match.start);
+                if (position > low.pdf && position < destination) low = { time: anchor.start, pdf: position };
+                else if (position >= destination && position < high.pdf) high = { time: anchor.start, pdf: position };
+              }
+              if (attempt === 0 && anchors.length) {
+                const last = anchors.at(-1)!;
+                const endPosition = coordinate(last.match.page, last.match.start + last.match.length);
+                if (endPosition > destination && last.end <= duration && last.end > low.time && high.time === duration) {
+                  high = { time: last.end, pdf: endPosition };
+                }
+              }
+            }
+          }
+        } catch (error) {
+          reasons.push({ part: index + 1, source: 'section audio search', reason: error instanceof Error ? error.message : String(error) });
+        } finally { session?.close(); }
+      }
+    }
+    const target = pick();
+    if (!target) {
+      const gap = outsideCoverage.size === tracks.length;
+      console.info('[Narra paragraph lookup] No confirmed timestamp', JSON.stringify({ page: page.index + 1, offset,
+        reason: gap ? 'page is outside the verified audio boundaries' :
+          found.length ? 'competing matches at different audio positions' : 'no matching timed passage',
+        attempts: [...new Map(reasons.map(reason => [JSON.stringify(reason), reason])).values()].slice(0, 24), sampled }));
+      return gap ? 'coverage-gap' : undefined;
+    }
+    await stores[target.part].write(key, { ...target, revision: pdfRevision, audio: tracks[target.part].name })
+      .catch(error => console.warn('[Narra paragraph lookup] Could not cache confirmed timestamp', error));
+    return target;
   }
 
   function changeSpeed() {
@@ -1328,9 +1590,62 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
     flushProgress();
     onBack();
   };
+  const readingDock = !fullScreen && narrationEnabled && page && !error && <View style={[s.dock, { backgroundColor: c.card, borderTopColor: c.border, paddingHorizontal: desktop ? 12 : 20 }]}>
+      <View accessible accessibilityRole="adjustable" accessibilityLabel={audio ? 'Seek in audiobook' : 'Seek in narration'}
+        accessibilityValue={{ min: 0, max: 100, now: Math.round(displayedSeekProgress) }}
+        accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+        onAccessibilityAction={event => seek((seekProgress + (event.nativeEvent.actionName === 'increment' ? 5 : -5)) / 100)}
+        onLayout={event => { progressWidth.current = event.nativeEvent.layout.width; }}
+        onStartShouldSetResponder={() => true}
+        onResponderGrant={({ nativeEvent }) => {
+          scrubOrigin.current = { local: nativeEvent.locationX, page: nativeEvent.pageX };
+          setScrubFraction(scrubAt(nativeEvent.pageX) ?? null);
+        }}
+        onResponderMove={({ nativeEvent }) => setScrubFraction(scrubAt(nativeEvent.pageX) ?? null)}
+        onResponderRelease={({ nativeEvent }) => {
+          const fraction = scrubAt(nativeEvent.pageX);
+          scrubOrigin.current = null;
+          setScrubFraction(null);
+          if (fraction !== undefined) seek(fraction);
+        }}
+        onResponderTerminate={() => { scrubOrigin.current = null; setScrubFraction(null); }}
+        style={[{ height: 30, paddingHorizontal: 7, justifyContent: 'center' },
+          Platform.OS === 'web' && ({ touchAction: 'none', cursor: 'pointer' } as ViewStyle)]}>
+        <View pointerEvents="none" style={{ height: 4, borderRadius: 2, backgroundColor: c.border }}>
+          <View style={{ height: 4, borderRadius: 2, width: `${displayedSeekProgress}%`, backgroundColor: c.text }} />
+          <View style={{ position: 'absolute', top: -5, left: `${displayedSeekProgress}%`, marginLeft: -7,
+            width: 14, height: 14, borderRadius: 7, backgroundColor: c.text }} />
+        </View>
+      </View>
+      <View style={[s.row, { justifyContent: 'space-between' }]}>
+        <Pressable accessibilityRole={audio && !syncTest ? 'button' : undefined} accessibilityLabel={audio && !syncTest ? `Choose audiobook part, current part ${part + 1}` : undefined}
+          disabled={!audio || syncTest} onPress={() => setShowParts(true)}>
+          <Txt kind="mono" size={desktop ? 10 : 11} tone="muted">{audio ? `${formatTime(audioStatus.currentTime)} / ${formatTime(audioDuration)} · Part ${part + 1}` : desktop ? pageTime : `${pageTime} · Page estimate`}</Txt>
+        </Pressable>
+        <Txt kind="mono" size={desktop ? 10 : 11} tone="muted">{Math.round(progress)}%{desktop ? '' : ' of book'}</Txt>
+      </View>
+      {!!notice && <Txt size={13} tone="muted" accessibilityLiveRegion="polite">{notice}</Txt>}
+      <View style={[s.row, { gap: 0 }]}>
+        <View style={[s.center, { flex: 1, minHeight: 44 }]}>
+          <Txt kind="mono" size={11} tone="muted">{rate}×</Txt>
+        </View>
+        <View style={[s.center, { flex: 1 }]}><IconButton name="skip-previous" label="Previous paragraph" disabled={loading || activeParagraph <= 0} onPress={() => skipParagraph(-1)} /></View>
+        <View style={[s.center, { flex: 1 }]}>
+        <Pressable accessibilityRole="button" accessibilityLabel={playback === 'playing' ? 'Pause narration' : 'Play narration'} accessibilityState={{ disabled: loading }}
+          disabled={loading} onPress={playback === 'playing' ? pause : () => void start()}
+          style={[s.center, { width: 44, height: 44, borderRadius: 22, backgroundColor: c.text, opacity: loading ? 0.4 : 1 }]}>
+          <Icon name={playback === 'playing' ? 'pause' : 'play-arrow'} color={c.ink} size={25} />
+        </Pressable>
+        </View>
+        <View style={[s.center, { flex: 1 }]}><IconButton name="skip-next" label="Next paragraph" disabled={loading || activeParagraph >= paragraphs.length - 1} onPress={() => skipParagraph(1)} /></View>
+        <View style={[s.center, { flex: 1 }]}><IconButton name="open-in-full" label="Enter full-screen reading" onPress={() => setFullScreen(true)} /></View>
+      </View>
+    </View>;
   return <>
     {!plainText && !failure.current && <PdfWebView file={file} ref={extractor} onMessage={receive} />}
-    {player ? <AudiobookPlayer file={file} info={playerInfo} title={bookName || title.replace(/_+/g, ' ')}
+    {player ? <View style={{ flex: 1, flexDirection: desktop ? 'row' : 'column' }}>
+      {desktopNavigation}
+      <View style={{ flex: 1, minWidth: 0 }}><AudiobookPlayer file={file} info={playerInfo} title={bookName || title.replace(/_+/g, ' ')}
       subtitle={audio && tracks.length > 1 ? `Part ${part + 1} of ${tracks.length}` :
         chapter ? `Chapter ${chapterIndex + 1} · ${chapter.title}` : page ? `Page ${currentNumber} of ${page.pageCount}` : ''}
       paragraph={audio && !liveMatch ? 'Listening for a matching passage…' : paragraphs[activeParagraph]?.text}
@@ -1349,11 +1664,28 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
       onPrevious={() => tracks.length > 1 && !syncTest ? jumpPart(part - 1) : playerJump((chapter && chapter.page < currentNumber ? chapter.page : previousChapter?.page) ?? currentNumber - 1)}
       onNext={() => tracks.length > 1 && !syncTest ? jumpPart(part + 1) : playerJump(nextChapter?.page ?? currentNumber + 1)} onSeek={seek} onSpeed={changeSpeed}
       onVoice={() => { if (active.current) pause(); onPickVoice(); }}
-      onSleep={changeSleepTimer} /> : <>
+      onSleep={changeSleepTimer} /></View></View> : <View style={{ flex: 1, flexDirection: desktop ? 'row' : 'column' }}>
+    {desktop && !fullScreen && <View style={{ width: desktopRailWidth, backgroundColor: c.card, borderRightWidth: 1, borderRightColor: c.border }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, gap: 12 }}>
+        <View style={s.row}><Icon name="auto-stories" size={22} /><Txt kind="serifStrong" size={21}>Narra</Txt></View>
+        <Pressable accessibilityRole="button" onPress={leaveReader} style={[s.row, { minHeight: 38 }]}>
+          <Icon name="arrow-back" size={17} /><Txt size={13}>Book Details</Txt>
+        </Pressable>
+        {!!contents?.length && <View style={{ gap: 4 }}>
+          <Txt kind="serifStrong" size={20}>Chapters</Txt>
+          {contents.map((entry, index) => <Pressable key={index} accessibilityRole="button" accessibilityState={{ selected: chapterIndex === index }}
+            onPress={() => void jumpToChapter(entry.page, entry.title)} style={{ padding: 8, borderRadius: 8, backgroundColor: chapterIndex === index ? c.raised : 'transparent' }}>
+            <Txt kind={chapterIndex === index ? 'strong' : 'body'} size={13} tone={chapterIndex === index ? 'text' : 'muted'} lines={2}>{index + 1}. {entry.title}</Txt>
+          </Pressable>)}
+        </View>}
+      </ScrollView>
+      {readingDock}
+    </View>}
+    <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
     {fullScreen && <StatusBar hidden />}
     {!fullScreen && <View style={[s.header, { borderBottomWidth: 1, borderBottomColor: c.border }]}>
-      <IconButton name="arrow-back" label="Back" onPress={leaveReader} />
-      <View style={[s.copy, { alignItems: 'center' }]}>
+      {!desktop && <IconButton name="arrow-back" label="Back" onPress={leaveReader} />}
+      <View style={[s.copy, { alignItems: desktop ? 'flex-start' : 'center' }]}>
         <Txt kind="serif" size={21} lines={1}>{bookName || title.replace(/_+/g, ' ')}</Txt>
         {page && <Txt kind="mono" size={11} tone="muted">Page {currentNumber} of {page.pageCount} · {Math.round(progress)}%</Txt>}
       </View>
@@ -1363,7 +1695,7 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
     </View>}
     <ScrollView ref={scroll} key={page?.index} contentInsetAdjustmentBehavior="never"
       onLayout={event => { viewport.current.height = event.nativeEvent.layout.height; }}
-      contentContainerStyle={[s.content, { padding: 24, paddingTop: 24, gap: 18, width: '100%', maxWidth: 620, alignSelf: 'center' },
+      contentContainerStyle={[s.content, { padding: 24, paddingTop: 24, gap: 18, width: '100%', maxWidth: desktop ? 720 : 620, alignSelf: 'center' },
       fullScreen && { paddingBottom: 78 }]} style={{ flex: 1 }}
       onContentSizeChange={() => {
         const saved = restoreScroll.current;
@@ -1398,7 +1730,13 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
           }}>
             <Txt kind="mono" size={11} tone="muted" style={{ letterSpacing: 1.4, textTransform: 'uppercase' }}>{chapter ? `Chapter ${chapterIndex + 1}` : `Page ${currentNumber}`}</Txt>
             {(page.heading || (chapter?.page === currentNumber && chapter.title)) &&
-              <Txt kind="serif" size={35} selectable>{page.heading ? renderPassage(page.heading, 0, narrationEnabled) : chapter?.title}</Txt>}
+              <Pressable disabled={!audio || !page.heading}
+                nativeID={audio && page.heading ? `narra-audio-paragraph-${page.index}-0` : undefined}
+                onPress={event => { if (page.heading) pressParagraph(event, page, { text: page.heading, start: 0 }); }}
+                accessibilityRole={audio && page.heading ? 'button' : undefined}
+                accessibilityLabel={audio && page.heading ? `Play from ${page.heading}` : undefined}>
+                <Txt kind="serif" size={35} selectable>{page.heading ? renderPassage(page.heading, 0, narrationEnabled) : chapter?.title}</Txt>
+              </Pressable>}
           </View>
           {paragraphs.map((paragraph, index) => {
             const highlighted = playback !== 'idle' && (audio ? liveMatch?.page === page.index : narrationEnabled) && activeParagraph === index;
@@ -1406,10 +1744,13 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
             // Follow the paragraph after the narration card changes the layout.
             const follow = highlighted && playback === 'playing';
             return <Pressable key={`${paragraph.start}:${follow}`}
+              nativeID={audio ? `narra-audio-paragraph-${page.index}-${paragraph.start}` : undefined}
               disabled={!audio}
               accessibilityRole={audio ? 'button' : undefined}
               accessibilityLabel={audio ? `Play from paragraph ${index + 1}` : undefined}
-              onPress={audio ? () => void jumpToParagraph(page, paragraph) : undefined}
+              accessibilityHint={audio ? 'Double-tap to play the matching audiobook passage' : undefined}
+              onAccessibilityTap={audio ? () => void jumpToParagraph(page, paragraph) : undefined}
+              onPress={audio ? event => pressParagraph(event, page, paragraph) : undefined}
               onLayout={event => {
               const { y, height } = event.nativeEvent.layout;
               paragraphY.current.set(`${page.index}:${index}`, y);
@@ -1445,64 +1786,14 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
           </View>
         </>}
     </ScrollView>
-    {!fullScreen && narrationEnabled && page && !error && <View style={[s.dock, { backgroundColor: c.card, borderTopColor: c.border }]}>
-      <View accessible accessibilityRole="adjustable" accessibilityLabel={audio ? 'Seek in audiobook' : 'Seek in narration'}
-        accessibilityValue={{ min: 0, max: 100, now: Math.round(displayedSeekProgress) }}
-        accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
-        onAccessibilityAction={event => seek((seekProgress + (event.nativeEvent.actionName === 'increment' ? 5 : -5)) / 100)}
-        onLayout={event => { progressWidth.current = event.nativeEvent.layout.width; }}
-        onStartShouldSetResponder={() => true}
-        onResponderGrant={({ nativeEvent }) => {
-          scrubOrigin.current = { local: nativeEvent.locationX, page: nativeEvent.pageX };
-          setScrubFraction(scrubAt(nativeEvent.pageX) ?? null);
-        }}
-        onResponderMove={({ nativeEvent }) => setScrubFraction(scrubAt(nativeEvent.pageX) ?? null)}
-        onResponderRelease={({ nativeEvent }) => {
-          const fraction = scrubAt(nativeEvent.pageX);
-          scrubOrigin.current = null;
-          setScrubFraction(null);
-          if (fraction !== undefined) seek(fraction);
-        }}
-        onResponderTerminate={() => { scrubOrigin.current = null; setScrubFraction(null); }}
-        style={[{ height: 30, paddingHorizontal: 7, justifyContent: 'center' },
-          Platform.OS === 'web' && ({ touchAction: 'none', cursor: 'pointer' } as ViewStyle)]}>
-        <View pointerEvents="none" style={{ height: 4, borderRadius: 2, backgroundColor: c.border }}>
-          <View style={{ height: 4, borderRadius: 2, width: `${displayedSeekProgress}%`, backgroundColor: c.text }} />
-          <View style={{ position: 'absolute', top: -5, left: `${displayedSeekProgress}%`, marginLeft: -7,
-            width: 14, height: 14, borderRadius: 7, backgroundColor: c.text }} />
-        </View>
-      </View>
-      <View style={[s.row, { justifyContent: 'space-between' }]}>
-        <Pressable accessibilityRole={audio && !syncTest ? 'button' : undefined} accessibilityLabel={audio && !syncTest ? `Choose audiobook part, current part ${part + 1}` : undefined}
-          disabled={!audio || syncTest} onPress={() => setShowParts(true)}>
-          <Txt kind="mono" size={11} tone="muted">{audio ? `${formatTime(audioStatus.currentTime)} / ${formatTime(audioDuration)} · Part ${part + 1}` : `${pageTime} · Page estimate`}</Txt>
-        </Pressable>
-        <Txt kind="mono" size={11} tone="muted">{Math.round(progress)}% of book</Txt>
-      </View>
-      {!!notice && <Txt size={13} tone="muted" accessibilityLiveRegion="polite">{notice}</Txt>}
-      <View style={[s.row, { gap: 0 }]}>
-        <View style={[s.center, { flex: 1, minHeight: 44 }]}>
-          <Txt kind="mono" size={11} tone="muted">{rate}×</Txt>
-        </View>
-        <View style={[s.center, { flex: 1 }]}><IconButton name="skip-previous" label="Previous paragraph" disabled={loading || activeParagraph <= 0} onPress={() => skipParagraph(-1)} /></View>
-        <View style={[s.center, { flex: 1 }]}>
-        <Pressable accessibilityRole="button" accessibilityLabel={playback === 'playing' ? 'Pause narration' : 'Play narration'} accessibilityState={{ disabled: loading }}
-          disabled={loading} onPress={playback === 'playing' ? pause : () => void start()}
-          style={[s.center, { width: 44, height: 44, borderRadius: 22, backgroundColor: c.text, opacity: loading ? 0.4 : 1 }]}>
-          <Icon name={playback === 'playing' ? 'pause' : 'play-arrow'} color={c.ink} size={25} />
-        </Pressable>
-        </View>
-        <View style={[s.center, { flex: 1 }]}><IconButton name="skip-next" label="Next paragraph" disabled={loading || activeParagraph >= paragraphs.length - 1} onPress={() => skipParagraph(1)} /></View>
-        <View style={[s.center, { flex: 1 }]}><IconButton name="open-in-full" label="Enter full-screen reading" onPress={() => setFullScreen(true)} /></View>
-      </View>
-    </View>}
+    {(!desktop || fullScreen) && readingDock}
     {fullScreen && <View style={{ position: 'absolute', right: 16, bottom: 12, borderRadius: 24, borderWidth: 1, flexDirection: 'row', alignItems: 'center',
       borderColor: c.border, backgroundColor: c.card, zIndex: 1 }}>
       {page && !loading && !error && <Txt kind="mono" size={11} tone="muted" style={{ paddingLeft: 14 }}>{pageTime} · {Math.round(progress)}%</Txt>}
       <IconButton name={narrationEnabled ? 'volume-up' : 'volume-off'} label={narrationEnabled ? 'Turn narration off' : 'Turn narration on'} onPress={toggleNarration} />
       <IconButton name="close-fullscreen" label="Exit full-screen reading" onPress={() => setFullScreen(false)} />
     </View>}
-    </>}
+    </View></View>}
     <Modal visible={showParts} presentationStyle="pageSheet" animationType="slide" onRequestClose={() => setShowParts(false)}>
       <SafeAreaView style={{ flex: 1, backgroundColor: c.bg }}>
         <View style={s.header}><Txt kind="serif" size={25}>Audiobook Parts</Txt><Button secondary label="Done" onPress={() => setShowParts(false)} /></View>
@@ -1526,12 +1817,26 @@ export default function Reader({ file, title, initialPage, initialAnnotation, in
             style={{ minWidth: 64, minHeight: 44, backgroundColor: c.card, color: c.text, textAlign: 'center', borderRadius: 8 }} />
           <Button secondary label="Go" disabled={!Number.isInteger(Number(pageInput)) || Number(pageInput) < 1 || Number(pageInput) > pageCount.current} onPress={() => jumpTo(Number(pageInput))} />
         </View>
-        <FlatList data={contents ?? []} keyExtractor={(item, index) => `${item.page}:${index}`} contentContainerStyle={{ paddingHorizontal: 20 }}
+        {contentsAudioParts.size > 0 && <View style={[s.row, { gap: 6, paddingHorizontal: 20, paddingBottom: 8 }]}>
+          <Icon name="headphones" size={14} color={c.muted} />
+          <Txt size={11} tone="muted">Some passages matched · Press a paragraph twice to play</Txt>
+        </View>}
+        <FlatList data={contents ?? []} extraData={contentsAudioParts} keyExtractor={(item, index) => `${item.page}:${index}`} contentContainerStyle={{ paddingHorizontal: 20 }}
           ListEmptyComponent={<Txt tone="muted" size={13} style={{ paddingVertical: 14 }}>{contents ? 'This PDF has no embedded chapter list.' : 'Loading chapter list…'}</Txt>}
-          renderItem={({ item }) => <Pressable accessibilityRole="button" onPress={() => void jumpToChapter(item.page, item.title)}
-            style={[s.row, s.between, { paddingVertical: 14, borderTopWidth: 1, borderTopColor: c.border }]}>
-            <View style={s.copy}><Txt>{item.title}</Txt></View><Txt kind="mono" size={11} tone="muted">{item.page}</Txt>
-          </Pressable>} />
+          renderItem={({ item }) => {
+            const parts = contentsAudioParts.get(item.page);
+            return <Pressable accessibilityRole="button"
+              accessibilityHint={parts ? `Matched audiobook passages in ${parts.length === 1 ? 'part' : 'parts'} ${parts.join(', ')}` : undefined}
+              onPress={() => void jumpToChapter(item.page, item.title)}
+              style={[s.row, s.between, { paddingVertical: 14, borderTopWidth: 1, borderTopColor: c.border }]}>
+              <View style={s.copy}><Txt>{item.title}</Txt></View>
+              {parts && <View style={[s.row, { gap: 4 }]}>
+                <Icon name="headphones" size={15} color={c.muted} />
+                <Txt kind="mono" size={10} tone="muted">{parts.length > 3 ? `${parts.length} parts` : parts.join(', ')}</Txt>
+              </View>}
+              <Txt kind="mono" size={11} tone="muted">{item.page}</Txt>
+            </Pressable>;
+          }} />
       </SafeAreaView>
     </Modal>
     <Modal visible={!!annotationView} presentationStyle="pageSheet" animationType="slide" onRequestClose={() => setAnnotationView(undefined)}>

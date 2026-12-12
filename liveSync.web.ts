@@ -23,17 +23,36 @@ function ask(worker: Worker, message: object, transfer: Transferable[] = []) {
 }
 
 export async function createLiveSync(path: string) {
+  const file = await new File(path).blob();
   const decoder = new Worker('/sync-test/decode.js');
   const speech = new Worker('/sync-test/worker.mjs', { type: 'module' });
   try {
-    await ask(decoder, { action: 'open', file: await new File(path).blob() });
+    await ask(decoder, { action: 'open', file });
   } catch (error) { decoder.terminate(); speech.terminate(); throw error; }
   let busy = false;
   const cache = new Map<string, LiveRecognition>();
   return {
+    duration() {
+      return new Promise<number | undefined>(resolve => {
+        const media = new Audio();
+        const url = URL.createObjectURL(file);
+        const timer = setTimeout(() => finish(), 5_000);
+        function finish(duration?: number) {
+          clearTimeout(timer);
+          media.onloadedmetadata = media.onerror = null;
+          media.removeAttribute('src');
+          URL.revokeObjectURL(url);
+          resolve(duration);
+        }
+        media.preload = 'metadata';
+        media.onloadedmetadata = () => finish(Number.isFinite(media.duration) ? media.duration : undefined);
+        media.onerror = () => finish();
+        media.src = url;
+      });
+    },
     async recognize(currentTime: number, options?: { duration?: number; lookBehind?: number }): Promise<LiveRecognition> {
       const lookBehind = options?.lookBehind ?? 1.5;
-      const duration = Math.min(16, Math.max(8, Math.round(options?.duration ?? 10)));
+      const duration = Math.min(36, Math.max(8, Math.round(options?.duration ?? 10)));
       const start = Math.max(0, Math.floor(currentTime - lookBehind));
       const key = `${start}:${duration}`;
       if (cache.has(key)) return cache.get(key)!;
